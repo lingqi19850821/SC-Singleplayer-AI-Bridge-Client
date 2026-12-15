@@ -18,6 +18,8 @@ The [game API](https://github.com/lingqi19850821/SC-Singleplayer-AI-Bridge) lets
 
 **Two Windows x64 PCs on the same LAN · Build from source.** You supply the game, the API and a Codex account with model access.
 
+The [VirusTotal URL report](https://www.virustotal.com/gui/url/f9db17a48b20d8b35e9de62ba7fba85a00050e49f3165f0cff1e8fc957e2f966) covers only this repository’s GitHub address. Scan source files, archives and executables separately.
+
 ### How the team plays
 
 **Interaction** talks to you, reads the briefing and uses Computer Use to navigate menus with your permission. **Tactics** plans the mission from situation reports. **Operator** moves the camera, selects units, issues orders and checks the results through the API.
@@ -121,6 +123,8 @@ To pause, ask Interaction to open the game menu. Wait for the menu to appear and
 
 **同一局域网内的两台 Windows x64 电脑 · 从源码构建。** 你需要自备游戏、API 和可用的 Codex 账号。
 
+[VirusTotal 网址检测报告](https://www.virustotal.com/gui/url/f9db17a48b20d8b35e9de62ba7fba85a00050e49f3165f0cff1e8fc957e2f966) 仅针对本仓库的 GitHub 网址。源码、压缩包和可执行文件需单独扫描。
+
 ### 核心特性
 
 **交流组**与你对话，阅读任务简报，并通过 Computer Use 操作你授权的菜单。**战术组**根据战况制定计划。**操作组**通过游戏 API 移动镜头、选择单位、下达指令并检查结果。
@@ -221,6 +225,8 @@ Desktop  ←── 局域网配对 ──→  Host  ←──→  Codex（三个
 [遊戲 API](https://github.com/lingqi19850821/SC-Singleplayer-AI-Bridge) 提供觀察戰場和操作遊戲的介面。**SC Singleplayer AI Bridge Client** 提供執行三個角色的主機程式 **Host**，以及讓你與 AI 對話、查看決策過程的圖形介面 **Desktop**。
 
 **同一區域網路內的兩台 Windows x64 電腦 · 從原始碼建置。** 你需要自備遊戲、API 和可用的 Codex 帳號。
+
+[VirusTotal 網址檢測報告](https://www.virustotal.com/gui/url/f9db17a48b20d8b35e9de62ba7fba85a00050e49f3165f0cff1e8fc957e2f966) 僅針對本儲存庫的 GitHub 網址。原始碼、壓縮檔和執行檔需另行掃描。
 
 ### 核心功能
 
