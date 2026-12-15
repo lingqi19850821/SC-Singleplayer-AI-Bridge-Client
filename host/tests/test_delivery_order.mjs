@@ -1,0 +1,216 @@
+// Offline Python-wire boundary through the actual transport, routing and driver.
+// Nothing here starts a game, Codex session or external process.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {EventEmitter} from 'node:events';
+import {PassThrough} from 'node:stream';
+import {setImmediate as next} from 'node:timers/promises';
+import {CodexPlayerDriver} from '../codex_player_driver.mjs';
+import {LeanPlayerTransport} from '../lean_player_transport.mjs';
+import {SerializedTransport,ThreeRoleClient} from '../coordinator.mjs';
+
+const unit='entity:0123456789abcdef';
+const snapshot=tick=>({source:'observe_view',update:'replace',result:{status:'observed',
+  observed_tick_ms:tick,units:{[unit]:{entity_token:unit,relation:'enemy',position:{x:17,y:2},bounds_px:[8,9,8,10]}}}});
+const packet=(id,...records)=>({type:'information',run_ref:'run',delivery_id:String(id),records});
+const until=async predicate=>{
+  for(let i=0;i<20;i++){if(predicate())return;await next();}
+  assert.fail('no progress before yielding to the next simulated role operation');
+};
+
+function setup(t,{active=true,gate=null}={}){
+  const calls=[],submitted=[],wire=[],diagnostics=[],interaction=[];
+  const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough(),stderr:new PassThrough()});
+  const rpc=Object.assign(new EventEmitter(),{
+    request(method,params){
+      calls.push(method);
+      submitted.push({method,params});
+      return gate?.promise??Promise.resolve({turnId:'acting',turn:{id:'new'}});
+    },
+    respond(id,result){calls.push('respond');this.last={id,result};},
+  });
+  const driver=new CodexPlayerDriver(rpc,{compactModelInput:true,ownsRpc:false});
+  driver.threadId='operator';
+  driver.activeTurn=active?'acting':null;
+  driver.on('diagnostic',d=>diagnostics.push(d));
+  const owner={runRef:'run',observePublic(){},captureMissionObjectives(){},
+    tacticsDigest:{consume(){}},queueTacticsDigest(){},roles:{interaction:{
+      deliver:async messages=>{interaction.push(...messages);}
+    }},record:async()=>{}};
+  const base=new LeanPlayerTransport(child,{timeoutMs:1500,emitText:raw=>
+    ThreeRoleClient.prototype.fanout.call(owner,raw,text=>driver.deliver(text),{ticketScope:'episode'})});
+  const give=msg=>child.stdout.write(JSON.stringify(msg)+'\n');
+  const transport=new SerializedTransport(base,{ticketScope:'episode'});
+  driver.transport=transport;
+  driver.transportReady=Promise.resolve();
+  give({type:'ready',request_completion:'delivery_complete'});
+  child.stdin.on('data',data=>{for(const row of data.toString().trim().split('\n'))wire.push(JSON.parse(row));});
+  const action=async(options={})=>{
+    driver.receive({id:'tool',method:'item/tool/call',params:{threadId:'operator',
+      tool:'scapi_action',arguments:{op:'camera',args:{x:20,y:80},...options}}});
+    const match=row=>row.op===(options.op??'camera');
+    await until(()=>wire.some(match));
+    return wire.find(match).id;
+  };
+  const reply=(id,feedback={})=>{
+    give({type:'response',id,result:{status:'applied'},feedback:{revision:3,...feedback}});
+    give({type:'delivery_complete',id});
+  };
+  t.after(()=>{gate?.resolve({turnId:'acting'});child.stdin.destroy();child.stdout.destroy();child.stderr.destroy();});
+  return {base,driver,rpc,submitted,calls,wire,diagnostics,interaction,give,action,reply};
+}
+
+for(const gathering of ['mineral','gas']){
+  test('operator routes one '+gathering+' worker selection without substituting a coordinate',async t=>{
+    const {action,give,driver,wire,rpc,interaction}=setup(t);
+    const id=await action({op:'select_at',args:{gathering}});
+    assert.deepEqual(wire[0].args,{gathering});
+    const selection={pid:3,process_creation:'134389552027987843',epoch:8,generation:2,count:1};
+    give({type:'response',id,result:{status:'selected',selection},feedback:{revision:3,
+      selection:{fresh:true,result:{selection,owned:true,members:[{entity_token:unit,gathering,
+        position_basis:'gathering_site',position:{x:120,y:90},bounds_px:[8,9,8,10]}]}}}});
+    give({type:'delivery_complete',id});
+    await driver.actionTail;
+    const shown=JSON.parse(rpc.last.result.contentItems[0].text);
+    assert.deepEqual(shown.result.selection,{...selection,host_ticket_scope:'episode'});
+    assert.equal(shown.feedback.selection.result.members[0].gathering,gathering);
+    assert.equal(wire.length,1);
+    assert.equal(interaction.length,0);
+  });
+}
+
+test('compact feedback is opt-in, validated and local to the tool response',async t=>{
+  const {action,reply,driver,wire,rpc}=setup(t);
+  const id=await action({compact_feedback:true});
+  assert.equal(Object.hasOwn(wire[0],'compact_feedback'),false);
+  const common={pid:2,process_creation:'134389552027987843',epoch:8,selection_generation:2,card_generation:7};
+  const buttons=[1,4].map(slot=>({slot,button:{...common,slot}}));
+  reply(id,{command_card:{fresh:true,result:{status:'observed',buttons}},
+    placement_grid:{status:'observed',grid:['GRF']}});
+  await driver.actionTail;
+  const shown=JSON.parse(rpc.last.result.contentItems[0].text).feedback;
+  assert.deepEqual(shown.command_card.result.button_base,common);
+  assert.deepEqual(shown.placement_grid.grid,['GRF']);
+  assert.equal(shown.placement_grid.color_rows,undefined);
+  driver.receive({id:'bad',method:'item/tool/call',params:{threadId:'operator',tool:'scapi_action',
+    arguments:{op:'camera',args:{x:0,y:0},compact_feedback:'true'}}});
+  await driver.actionTail;
+  assert.equal(wire.length,1);
+  assert.equal(rpc.last.id,'bad');
+  assert.equal(JSON.parse(rpc.last.result.contentItems[0].text).reason,'invalid_public_arguments');
+});
+
+test('a diagnostic listener cannot swallow a known result or fabricate acceptance',async t=>{
+  const {action,reply,give,driver,base,rpc,calls,wire}=setup(t);
+  driver.on('diagnostic',d=>{if(d.kind==='action_input_order')throw new Error('diagnostic fixture');});
+  const id=await action();
+  give(packet(8,snapshot(301)));
+  reply(id);
+  await driver.actionTail;
+  await base.deliveryTail;
+  assert.equal(JSON.parse(rpc.last.result.contentItems[0].text).result.status,'applied');
+  assert.deepEqual(calls,['turn/steer','respond']);
+  assert.deepEqual(wire.slice(1),[{type:'delivery_ack',delivery_id:'8'}]);
+});
+
+test('a fresh screen reaches steer before tool result while actual receipt is still withheld',async t=>{
+  const gate=Promise.withResolvers();
+  const {action,give,reply,driver,base,calls,submitted,rpc,wire,interaction,diagnostics}=setup(t,{gate});
+  const id=await action();
+  give(packet(10,snapshot(1150)));
+  reply(id);
+  await until(()=>calls.includes('respond'));
+  assert.deepEqual(calls,['turn/steer','respond']);
+  assert.equal(submitted[0].params.expectedTurnId,'acting');
+  const input=JSON.parse(submitted[0].params.input[0].text)[0].records[0].result;
+  assert.equal(input.observed_tick_ms,1150);
+  assert.deepEqual(input.units[unit].bounds_px,[8,9,8,10]);
+  assert.equal(driver.informationState.view??null,null);
+  assert.equal(wire.length,1);
+  assert.equal(JSON.parse(rpc.last.result.contentItems[0].text).result.status,'applied');
+  const order=diagnostics.find(x=>x.kind==='action_input_order');
+  assert.equal(order.delivery_id,'10');
+  assert.equal(order.submitted_before_result,true);
+  assert.equal(interaction.length,0);
+  gate.resolve({turnId:'acting'});
+  await base.deliveryTail;
+  assert.equal(driver.informationState.view.observed_tick_ms,1150);
+  assert.deepEqual(wire.slice(1),[{type:'delivery_ack',delivery_id:'10'}]);
+});
+
+test('queued input gets one dispatch opportunity, never waits on the tool it would unblock',async t=>{
+  const {action,give,reply,driver,base,calls,diagnostics,wire}=setup(t);
+  const gate=Promise.withResolvers();
+  driver.inputTail=gate.promise;
+  const id=await action();
+  give(packet(5,snapshot(610)));
+  reply(id);
+  await until(()=>calls.includes('respond'));
+  assert.deepEqual(calls,['respond']);
+  assert.equal(wire.length,1);
+  assert.equal(diagnostics.find(x=>x.kind==='action_input_order').submitted_before_result,false);
+  gate.resolve();
+  await base.deliveryTail;
+  assert.deepEqual(calls,['respond','turn/steer']);
+  assert.equal(wire[1].delivery_id,'5');
+});
+
+test('a runnable delayed input can start before result, without waiting for acceptance',async t=>{
+  const {action,give,reply,driver,base,calls}=setup(t);
+  const id=await action();
+  const gate=Promise.withResolvers();
+  driver.inputTail=gate.promise;
+  give(packet(20,snapshot(1840)));
+  setImmediate(gate.resolve);
+  reply(id);
+  await driver.actionTail;
+  await base.deliveryTail;
+  assert.deepEqual(calls,['turn/steer','respond']);
+});
+
+test('background callback failure before a later known response cannot replace or retry that response',async t=>{
+  const {action,give,reply,driver,base,calls,rpc,wire}=setup(t);
+  base.setInformationEmitter(async()=>{throw new Error('fixture delivery error');});
+  const id=await action();
+  give(packet(6,snapshot(700)));
+  await base.deliveryTail;
+  assert.ok(base.deliveryError);
+  assert.equal(base.blocked,true);
+  reply(id);
+  await driver.actionTail;
+  assert.deepEqual(calls,['respond']);
+  assert.equal(JSON.parse(rpc.last.result.contentItems[0].text).result.status,'applied');
+  assert.equal(wire.length,1);
+  await assert.rejects(base.request({op:'camera'}),/fixture delivery error/);
+});
+
+test('idle / long reasoning still accepts automatic input without tool calls, superseded input never ACKs',async t=>{
+  const {give,driver,base,calls,wire}=setup(t,{active:false});
+  give(packet(30,snapshot(2000)));
+  await base.deliveryTail;
+  assert.equal(driver.activeTurn,'new');
+  give(packet(31,snapshot(2010)));
+  await base.deliveryTail;
+  assert.deepEqual(calls,['turn/start','turn/steer']);
+  base.setInformationEmitter(raw=>driver.deliver(raw,{guard:()=>false}));
+  give(packet(32,snapshot(2050)));
+  await base.deliveryTail;
+  assert.deepEqual(wire.map(r=>r.delivery_id),['30','31']);
+  assert.equal(driver.informationState.view.observed_tick_ms,2010);
+});
+
+test('a stale active turn permits only the established explicit rejection fallback',async t=>{
+  const {base,give,rpc,calls,wire}=setup(t);
+  const request=rpc.request.bind(rpc);
+  rpc.request=(method,params)=>{
+    if(method==='turn/steer'){
+      calls.push(method);
+      return Promise.reject(Object.assign(new Error('no active turn'),{code:-32600}));
+    }
+    return request(method,params);
+  };
+  give(packet(35,snapshot(2080)));
+  await base.deliveryTail;
+  assert.deepEqual(calls,['turn/steer','turn/start']);
+  assert.equal(wire.length,1);
+});

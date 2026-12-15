@@ -1,0 +1,593 @@
+import assert from 'node:assert/strict';
+import {mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {setImmediate as settle} from 'node:timers/promises';
+import test from 'node:test';
+import {ThreeRoleClient, SerializedTransport} from '../coordinator.mjs';
+
+const run = 'current:1';
+const identity = {pid: 111, process_creation: '133969114204560347', epoch: 1};
+const readyArgs = ch => ({challenge_id: ch.id, generation: ch.generation, run_ref: ch.run, ready: true});
+
+// Real Host tool routing, Operator driver, save-context store and supervisor.
+// Only the game, CU, model deliveries and outer RPC are test doubles.
+async function fixture(t) {
+  const root = await mkdtemp(join(tmpdir(), 'scapi-menu-resume-'));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const saves = join(root, 'saves'), profile = join(saves, 'Pilot');
+  await mkdir(profile, {recursive: true});
+  let image = 0, call = 0;
+  const calls = new Map(), actions = [], trace = [];
+  const messages = {interaction: [], operator: [], tactics: []};
+  const cu = {
+    generation: 0, state: 'released', admission: false,
+    async enable({episodeId, phase}) {
+      // Production reuses the CU generation and last image while admission is open.
+      if (!this.admission) this.generation++;
+      Object.assign(this, {episodeId, phase, state: 'ready', admission: true});
+      return this.status();
+    },
+    async release() {
+      this.admission = false;
+      this.state = 'released';
+      await this.onRelease?.();
+      return this.status();
+    },
+    async status() { return {...this}; },
+  };
+  const game = {
+    session: {...identity}, capture_generation: 4, menu: false, protected: false,
+    frozen: null, held: null, owned: false, armed: true,
+    state() {
+      return {status: 'healthy', run_ref: run, session: {...this.session},
+        capture_generation: this.capture_generation, control: this.menu ? 'paused' : 'player',
+        paused: this.menu, menu_open: this.menu, handoff_pause_owned: this.owned,
+        api_healthy: true, capture_healthy: true, startup_complete: true, information_pending: false,
+        role_protection_blocked: this.protected, actions_armed: this.armed,
+        gameplay_allowed: this.armed, handoff_held: !this.armed};
+    },
+    async sessionControl({phase, generation, run_ref}) {
+      trace.push(phase);
+      assert.equal(run_ref, run);
+      if (phase === 'freeze') {
+        this.armed = false;
+        this.frozen = generation;
+        this.owned = false;
+        return {...this.state(), status: 'frozen', generation, player_control_owned: true,
+          actions_frozen: true, in_flight: 0};
+      }
+      if (phase === 'player_control_observe') {
+        assert.equal(this.frozen, generation);
+        const result = {...this.state(), status: 'observed', generation, player_control_owned: true};
+        await this.probe?.();
+        return result;
+      }
+      if (phase === 'hold') {
+        assert.notEqual(generation, this.frozen);
+        this.frozen = null;
+        this.held = generation;
+        this.armed = false;
+        if (!this.menu) this.menu = this.owned = true;
+        return {...this.state(), status: 'held', generation};
+      }
+      if (phase === 'health') return {...this.state(), generation};
+      assert.equal(phase, 'release');
+      assert.equal(generation, this.held);
+      assert.equal(cu.admission, false);
+      assert.equal(this.protected, false);
+      assert.ok(!this.menu || this.owned, 'never close a player or external menu');
+      this.armed = true;
+      this.menu = this.owned = false;
+      return {...this.state(), status: 'released', generation};
+    },
+    async request(command) {
+      assert.ok(this.armed && !this.menu);
+      actions.push({generation: this.held, ...command});
+      return {type: 'response', id: actions.length, result: {status: 'applied', camera: command.args}};
+    },
+  };
+  const client = new ThreeRoleClient({
+    rpc: {respond(id, {contentItems}) { calls.get(id)(JSON.parse(contentItems[0].text)); }},
+    store: {async append() {}},
+    computerUse: {backend: 'native', lifecycle: cu}, saveDir: saves, saveContextDir: join(root, 'contexts'),
+  });
+  client.runtimeRoot = root;
+  client.startPhaseObservation = () => {};
+  client.runRef = run;
+  client.gameConfigurationReady = true;
+  const accept = role => async input => {
+    const payload = typeof input === 'string' ? JSON.parse(input) : input;
+    messages[role].push(...payload);
+    if (role === 'tactics' && payload.some(message => message.type === 'player_command'))
+      await game.tacticsDelivery;
+    if (role === 'operator' && payload.some(message => message.type === 'session_readiness_request'))
+      await game.operatorDelivery;
+    return {status: 'accepted'};
+  };
+  for (const role of Object.keys(messages)) {
+    client.bindings.set(role, role);
+    client.roles[role] = {threadId: role, phase: 'active', deliver: accept(role)};
+  }
+  const binding = client.createOperatorBinding({thread: {id: 'operator'}, instructionSources: []}, {});
+  client.operatorRpc = binding.facade;
+  client.roles.operator = binding.role;
+  client.operator = Object.assign(binding.driver, {hostRun: run, transport: new SerializedTransport(game),
+    transportReady: Promise.resolve(), deliver: accept('operator')});
+  client.createSessionSupervisor();
+  const s = client.session;
+  Object.assign(s, {phase: 'playing', actionsAllowed: true, runRef: run, health: game.state()});
+  function tool(role, name, args) {
+    const id = ++call;
+    return new Promise(resolve => {
+      calls.set(id, resolve);
+      client.receive({id, method: 'item/tool/call', params: {threadId: role, tool: name, arguments: args}});
+    }).finally(() => calls.delete(id));
+  }
+  const command = args => tool('interaction', 'scapi_player_command', args);
+  const observe = args => tool('interaction', 'scapi_session_observation', args);
+  const action = () => tool('operator', 'scapi_action', {op: 'camera', args: {x: 20, y: 30}});
+  const ready = (ch = s.challenge, role = 'operator') => tool(role, 'scapi_session_ready', readyArgs(ch));
+  const compact = state => client.receive({method: 'item/' + state, params: {threadId: 'operator',
+    turnId: 'turn', item: {id: 'compact', type: 'contextCompaction'}}});
+  async function request(source_text) {
+    await s.playerMessage(source_text);
+    return {command_request_id: s.playerCommandRequest().command_request_id, source_text,
+      decision: 'execute', control: 'computer_use', executor: 'interaction', task_text: source_text};
+  }
+  function photo() {
+    cu.lastImageReceipt = {id: 'image-' + ++image, generation: cu.generation, has_image: true};
+    return {observation_id: cu.lastImageReceipt.id, cu_generation: cu.generation};
+  }
+  async function open(text, extra = {}) {
+    const args = {...await request(text), ...extra};
+    const grant = await command(args);
+    assert.equal(grant.status, 'control_authorized', JSON.stringify(grant));
+    return {...args, execution_id: grant.execution_id};
+  }
+  async function pause(save = false, text = save ? '存一份，然后保持暂停。' : '请先暂停。') {
+    const task = await open(text);
+    if (save) {
+      await writeFile(join(profile, 'now.sng'), 'fixture');
+      const result = await tool('interaction', 'scapi_save_context',
+        {action: 'record_save', save_name: 'now', profile_name: 'Pilot'});
+      assert.equal(result.status, 'recorded', JSON.stringify(result));
+      assert.equal(s.execution.savedGame, true);
+    }
+    game.menu = true;
+    photo();
+    return task;
+  }
+  const api = (task, executor = 'operator') => command({...task, control: 'api', executor});
+  const report = ({execution_id}, image = photo()) => observe({event: 'playing_observed', execution_id, ...image});
+  async function resume(text = '继续。', extra = {}) {
+    const task = await open(text, extra);
+    game.menu = false;
+    const result = await report(task);
+    assert.equal(result.status, 'awaiting_role_readiness', JSON.stringify(result));
+    return task;
+  }
+  return {client, s, game, cu, trace, messages, actions, command, observe, ready, compact, action,
+    request, photo, open, pause, api, report, resume};
+}
+
+for (const [save, text] of [[false, '继续'], [true, '把菜单关掉，接着打。提醒战术组留意东侧。']]) {
+  test((save ? 'saved' : 'plain') + ' player pause survives chat; explicit resume needs only current Operator', async t => {
+    const h = await fixture(t), {s, game, messages} = h;
+    const old = await h.pause(save);
+    assert.equal((await h.command({...await h.request('先别继续。为什么还在菜单？'), decision: 'withhold'})).status,
+      'withheld');
+    assert.ok(game.menu && !game.armed && !s.actionsAllowed);
+    assert.equal((await h.action()).reason, 'session_gameplay_not_released');
+    h.client.roles.tactics.phase = 'compacting';
+    const resumed = await h.resume(text, save ? {notify_roles: ['tactics'], notification_text: '留意东侧'} : {});
+    assert.notEqual(old.execution_id, resumed.execution_id);
+    assert.deepEqual(s.challenge?.requiredRoles, ['operator']);
+    const challenge = s.challenge;
+    assert.equal((await h.api(old)).status, 'rejected');
+    assert.equal((await h.ready(challenge, 'tactics')).status, 'rejected');
+    assert.equal((await h.ready()).status, 'ready');
+    assert.ok(game.menu && game.owned && !game.armed && h.cu.admission, 'ready alone cannot grant API');
+    const slow = Promise.withResolvers();
+    game.tacticsDelivery = slow.promise;
+    const continuation = h.api(resumed, save ? 'tactics' : 'operator');
+    await settle();
+    try {
+      assert.equal(s.phase, 'playing', 'Tactics delivery may still be pending');
+      assert.ok(!game.menu && game.armed && !h.cu.admission);
+      assert.equal((await h.action()).result.status, 'applied');
+      assert.equal(h.actions[0].generation, challenge.generation);
+    } finally { slow.resolve(); }
+    await continuation;
+    assert.equal(messages.tactics.filter(m => m.type === 'session_readiness_request').length, 0);
+    assert.equal(messages.tactics.filter(m => m.type === 'player_notice').length, save ? 1 : 0);
+    assert.equal(messages.tactics.filter(m => m.type === 'player_command').length, save ? 1 : 0);
+    assert.equal(h.trace.filter(p => p === 'release').length, 1);
+    assert.equal((await h.ready(challenge)).status, 'rejected');
+  });
+}
+
+test('API continuation before Operator ready reuses the challenge without waiting for Tactics or an old receipt', async t => {
+  const h = await fixture(t);
+  await h.pause();
+  const task = await h.resume('Resume when ready and pass the new objective to Tactics.');
+  const original = h.s.challenge;
+  assert.deepEqual(original.requiredRoles, ['operator']);
+  const slow = Promise.withResolvers();
+  h.game.tacticsDelivery = slow.promise;
+  const continuation = h.api(task, 'tactics');
+  await settle();
+  try {
+    assert.equal(h.s.challenge, original);
+    assert.ok(!h.game.armed && h.game.menu);
+    await h.s.rolePreparing('tactics');
+    assert.equal(h.s.challenge, original);
+    await h.ready();
+    assert.equal(h.s.phase, 'playing');
+    assert.equal(h.messages.tactics.filter(m => m.type === 'player_command').length, 1);
+    await h.pause();
+    const second = await h.resume('接着来吧');
+    assert.equal((await h.ready(original)).status, 'rejected');
+    assert.equal((await h.api(task)).status, 'rejected');
+    assert.ok(!h.game.armed);
+    await h.api(second);
+    await h.ready();
+    assert.ok(h.game.armed);
+  } finally { slow.resolve(); }
+  await continuation;
+});
+
+test('a compound pause, inspect and resume command stays on the same execution and fresh gameplay receipt', async t => {
+  const h = await fixture(t);
+  const task = await h.open('暂停看任务目标，再回游戏继续。');
+  h.game.menu = true;
+  assert.equal((await h.report(task)).status, 'rejected');
+  assert.ok(h.game.menu && !h.game.armed);
+  h.game.menu = false;
+  await h.report(task);
+  assert.deepEqual(h.s.challenge.requiredRoles, ['operator']);
+  assert.equal((await h.s.connectObservedGame()).status, 'rejected');
+  await h.api(task);
+  await h.ready();
+  assert.equal(h.s.phase, 'playing');
+});
+
+test('a direct save that did not request a continuing pause retains the existing checkpoint return', async t => {
+  const h = await fixture(t);
+  const task = await h.pause(true, '存一份以后直接继续。');
+  h.game.menu = false;
+  assert.equal((await h.api(task)).status, 'awaiting_role_readiness');
+  assert.deepEqual(h.s.challenge.requiredRoles, ['operator']);
+  await h.ready();
+  assert.equal(h.s.phase, 'playing');
+  assert.equal((await h.action()).result.status, 'applied');
+});
+
+test('pre-existing Operator protection defers ordinary CU without touching the native menu', async t => {
+  const h = await fixture(t);
+  const request = await h.request('暂停一下');
+  h.client.operator.protection = {phase: 'compacting'};
+  assert.equal((await h.command(request)).status, 'waiting_for_operator_compaction');
+  assert.ok(!h.cu.admission && h.trace.length === 0);
+  h.client.operator.protection = null;
+  await h.s.rolePrepared();
+  assert.equal(h.messages.interaction.at(-1).command_request_id, request.command_request_id);
+  assert.equal((await h.command(request)).status, 'control_authorized');
+  assert.ok(h.cu.admission && !h.game.armed);
+});
+
+test('unowned menu or blocked protection before CU grant cannot become a player pause', async t => {
+  for (const field of ['menu', 'protected']) {
+    const h = await fixture(t);
+    h.game[field] = true;
+    assert.equal((await h.command(await h.request('请暂停'))).status, 'failed');
+    assert.ok(!h.cu.admission && !h.game.armed && !h.s.playerMenuOwnsCu());
+    assert.equal(h.trace.includes('release'), false);
+  }
+});
+
+test('Stop during an ownership probe rejects the delayed grant and never reopens gameplay', async t => {
+  const h = await fixture(t);
+  await h.pause();
+  const pause = Promise.withResolvers(), entered = Promise.withResolvers();
+  h.game.probe = () => { entered.resolve(); return pause.promise; };
+  const pending = h.command(await h.request('接着打'));
+  await entered.promise;
+  h.s.stop();
+  pause.resolve();
+  assert.equal((await pending).status, 'rejected');
+  assert.ok(!h.s.playerMenuOwnsCu() && !h.s.actionsAllowed && h.game.menu);
+  assert.equal(h.trace.includes('release'), false);
+});
+
+test('old CU image, open or protected Menu, wrong player and direct API requests cannot release pause', async t => {
+  const h = await fixture(t);
+  const pause = await h.pause();
+  assert.equal((await h.api(pause)).status, 'rejected');
+  const request = await h.request('继续执行前面的指示');
+  assert.equal((await h.command({...request, source_text: '继续'})).status, 'rejected');
+  assert.equal((await h.command({...request, control: 'api', executor: 'operator'})).status, 'rejected');
+  const previous = h.photo();
+  const task = {...request, execution_id: (await h.command(request)).execution_id};
+  assert.ok(task.execution_id);
+  assert.equal((await h.report(task, previous)).reason, 'fresh_bound_cu_image_required');
+  assert.equal((await h.report(task)).status, 'rejected');
+  assert.equal((await h.api(task)).status, 'rejected');
+  assert.equal(h.s.phase, 'player_control');
+  assert.ok(h.game.menu && !h.game.armed && h.cu.admission);
+  h.game.protected = true;
+  h.game.menu = false;
+  assert.equal((await h.report(task)).status, 'rejected');
+  assert.equal(h.trace.includes('release'), false);
+});
+
+test('same run_ref cannot hide mismatched process, epoch, capture or CU owner at resume', async t => {
+  for (const change of [
+    h => h.game.session.pid++,
+    h => h.game.session.process_creation = '133969114204560348',
+    h => h.game.session.epoch++,
+    h => h.game.capture_generation++,
+    h => h.cu.generation++,
+    h => h.game.protected = true,
+  ]) {
+    const h = await fixture(t);
+    await h.pause();
+    change(h);
+    const result = await h.command(await h.request('继续'));
+    assert.notEqual(result.status, 'control_authorized', String(change));
+    assert.ok(!h.s.actionsAllowed && !h.game.armed && h.game.menu);
+    assert.equal(h.trace.includes('release'), false);
+  }
+});
+
+test('after binding, a changed capture or CU generation still cannot use an accepted challenge', async t => {
+  for (const change of [h => h.game.capture_generation++, h => h.cu.generation++]) {
+    const h = await fixture(t);
+    await h.pause();
+    const task = await h.resume();
+    await h.api(task);
+    change(h);
+    await h.ready();
+    assert.ok(!h.game.armed && !h.s.actionsAllowed);
+    assert.equal(h.s.phase, 'fault');
+    assert.equal(h.trace.includes('release'), false);
+  }
+});
+
+test('Operator compaction while paused defers a new CU authorization and wakes the current request only', async t => {
+  const h = await fixture(t);
+  await h.pause();
+  h.compact('started');
+  const old = await h.request('继续');
+  assert.equal((await h.command(old)).status, 'waiting_for_operator_compaction');
+  const request = await h.request('按之前计划继续吧。');
+  assert.equal((await h.command(request)).status, 'waiting_for_operator_compaction');
+  assert.equal(h.trace.filter(p => p === 'freeze').length, 1);
+  assert.ok(h.game.menu && !h.game.armed);
+  h.compact('completed');
+  await settle();
+  const notices = h.messages.interaction.filter(m => m.authorization === 'retry_player_menu_command');
+  assert.deepEqual(notices.map(m => m.command_request_id), [request.command_request_id]);
+  assert.equal((await h.command(old)).status, 'rejected');
+  const current = await h.command(request);
+  assert.equal(current.status, 'control_authorized');
+  h.game.menu = false;
+  await h.report(current);
+  await h.api({...request, execution_id: current.execution_id});
+  await h.ready();
+  assert.ok(h.game.armed);
+});
+
+test('Operator compaction after CU grant withdraws admission, protects any in-flight close and needs fresh CU', async t => {
+  for (const inFlight of [false, true]) {
+    const h = await fixture(t);
+    await h.pause();
+    const task = await h.open('现在继续吧');
+    const old = h.photo();
+    if (inFlight) h.game.menu = false;
+    h.compact('started');
+    await settle();
+    assert.ok(!h.cu.admission && !h.game.armed && h.game.menu);
+    assert.equal((await h.report(task, old)).status, 'rejected');
+    assert.equal((await h.api(task)).status, 'rejected');
+    h.compact('completed');
+    await settle();
+    assert.ok(h.cu.admission && h.cu.generation !== old.cu_generation && h.game.menu);
+    assert.equal(h.messages.interaction.at(-1).authorization, 'resume_player_menu_command');
+    h.game.menu = false;
+    assert.equal((await h.report(task, old)).status, 'rejected');
+    assert.equal((await h.report(task)).status, 'awaiting_role_readiness');
+    await h.api(task);
+    await h.ready();
+    assert.ok(h.game.armed);
+  }
+});
+
+test('Operator compaction after the gameplay image retains native hold and replaces the old challenge', async t => {
+  const h = await fixture(t);
+  await h.pause();
+  const task = await h.resume();
+  await h.api(task);
+  const old = h.s.challenge;
+  h.compact('started');
+  await settle();
+  assert.equal(h.s.phase, 'role_preparation_wait');
+  assert.ok(h.game.menu && h.game.owned && !h.game.armed);
+  h.compact('completed');
+  await settle();
+  assert.notEqual(h.s.challenge, old);
+  assert.equal((await h.ready(old)).status, 'rejected');
+  assert.deepEqual(h.s.challenge.requiredRoles, ['operator']);
+  await h.ready();
+  assert.ok(h.game.armed);
+});
+
+test('compaction during the actual menu probe cannot turn into a self-wait or bypass a new grant', async t => {
+  const h = await fixture(t);
+  await h.pause();
+  h.game.probe = () => {
+    h.game.probe = null;
+    h.compact('started');
+  };
+  const args = await h.request('继续');
+  const grant = await h.command(args);
+  assert.equal(grant.status, 'waiting_for_operator_compaction');
+  assert.ok(h.game.menu && !h.cu.admission);
+  h.compact('completed');
+  await settle();
+  assert.ok(h.cu.admission && h.game.menu);
+  const task = {...args, execution_id: grant.execution_id};
+  h.game.menu = false;
+  await h.report(task);
+  await h.api(task);
+  await h.ready();
+  assert.ok(h.game.armed);
+});
+
+test('compaction during CU release retains handoff protection and does not need a phantom CU owner', async t => {
+  const h = await fixture(t);
+  await h.pause();
+  const task = await h.resume();
+  await h.api(task);
+  h.cu.onRelease = () => {
+    h.cu.onRelease = null;
+    h.compact('started');
+  };
+  await h.ready();
+  assert.ok(!h.cu.admission && h.game.menu && !h.game.armed);
+  h.compact('completed');
+  await settle();
+  await h.ready();
+  assert.equal(h.s.phase, 'playing');
+  assert.ok(h.game.armed);
+});
+
+test('a newer instruction during interrupted resume supersedes the older CU task', async t => {
+  const h = await fixture(t);
+  await h.pause();
+  const old = await h.open('继续');
+  h.compact('started');
+  const later = await h.request('暂停并打开存档菜单');
+  assert.equal((await h.command(later)).status, 'waiting_for_operator_compaction');
+  h.compact('completed');
+  await settle();
+  const authorizations = h.messages.interaction.map(m => m.authorization);
+  assert.ok(!authorizations.includes('resume_player_menu_command'));
+  assert.ok(authorizations.includes('retry_player_menu_command'));
+  assert.equal((await h.command(later)).status, 'control_authorized');
+  assert.equal((await h.api(old)).status, 'rejected');
+  assert.ok(h.game.menu && !h.game.armed);
+});
+
+test('Stop or fault revokes pending Operator acceptance; a late ACK or ready never releases native hold', async t => {
+  for (const stop of [true, false]) {
+    const h = await fixture(t);
+    await h.pause();
+    const late = Promise.withResolvers();
+    h.game.operatorDelivery = late.promise;
+    const task = await h.resume();
+    await h.api(task);
+    const old = h.s.challenge;
+    assert.equal((await h.ready()).status, 'ready');
+    assert.equal(h.trace.includes('release'), false);
+    if (stop) h.s.stop();
+    else await h.s.fault('test_fault');
+    late.resolve();
+    await settle();
+    assert.equal(h.s.phase, stop ? 'stopped' : 'fault');
+    assert.equal(h.s.playerMenuOwnsCu(), false);
+    if (!stop) assert.equal((await h.ready(old)).status, 'rejected');
+    assert.equal(h.trace.includes('release'), false);
+    assert.equal((await h.action()).reason, 'session_gameplay_not_released');
+  }
+});
+
+test('Start remains dual-ready and uses task search; a normal in-game command still keeps API control', async t => {
+  const h = await fixture(t);
+  const task = await h.request('请操作组继续侦察');
+  assert.equal((await h.command({...task, control: 'api', executor: 'operator'})).status, 'player_command_dispatched');
+  assert.equal(h.s.phase, 'playing');
+  assert.equal(h.trace.length, 0);
+  h.s.phase = 'preparing';
+  h.s.runRef = null;
+  await h.s.requestReady('prestart');
+  assert.deepEqual(h.s.challenge.requiredRoles, ['tactics', 'operator']);
+  await h.ready();
+  assert.equal(h.s.phase, 'prestart_ready');
+  const request = h.messages.operator.find(m => m.type === 'session_readiness_request');
+  assert.match(request.instruction, /operation:"search"/u);
+  assert.match(request.instruction, /隔离/u);
+  await h.ready(h.s.challenge, 'tactics');
+  assert.equal(h.s.phase, 'awaiting_start');
+});
+
+test('continuing from victory, even with a repeated run_ref, requires a fresh double Start and Tips challenge', async t => {
+  const h = await fixture(t);
+  const {s} = h;
+  const episode = s.episodeId;
+  let signal;
+  // This fixture has no model turn callbacks. Complete the actual victory signal below.
+  s.onExperienceFinalize = request => { signal = request; };
+  await h.pause();
+  const task = await h.resume();
+  const old = s.challenge;
+  await h.api(task);
+  await h.ready();
+  assert.equal(s.phase, 'playing');
+  s.game.endEpisode = async () => ({native_cleanup_verified: true, worker_exit_verified: true, next_episode_prepared: true});
+  await s.nativePhase({...h.game.state(), available: true, fresh: true, phase: 'victory_visible', sequence: 1});
+  assert.equal(s.phase, 'victory_wait');
+  await s.playerMessage('继续');
+  assert.equal(s.phase, 'victory_wait');
+  assert.equal(s.episodeId, episode);
+  assert.equal(signal.episode_id, episode);
+  s.setExperienceFinalizeCompleted({...signal, status: 'completed',
+    unavailable_roles: [], timed_out_roles: [],
+    all_completed: true, partial: false, timed_out: false, pending_writes: 0,
+    roles: Object.fromEntries(['interaction', 'operator', 'tactics'].map(role => [role, {
+      done: true, status: 'completed', turn_status: 'completed',
+      failed_writes: 0, unknown_writes: 0, written: 0
+    }]))
+  });
+  assert.equal(s.status().next_mission_ready, true);
+  await s.playerMessage('继续');
+  assert.equal(s.phase, 'navigating');
+  assert.notEqual(s.episodeId, episode);
+  const execution_id = s.currentExecution().id;
+  assert.equal((await h.observe({event: 'briefing_started', execution_id, ...h.photo()})).status, 'accepted');
+  await h.observe({event: 'briefing_finished', execution_id, avatars_visible: 0, briefing_text: 'Next', ...h.photo()});
+  assert.equal(s.phase, 'briefing_wait');
+  await s.playerMessage('开始');
+  const prestart = s.challenge;
+  assert.deepEqual(prestart.requiredRoles, ['tactics', 'operator']);
+  await h.ready();
+  assert.equal(s.phase, 'prestart_ready');
+  await h.ready(prestart, 'tactics');
+  assert.equal(s.phase, 'awaiting_start');
+  h.game.session.epoch++;
+  h.game.menu = h.game.owned = false;
+  // Simulate a replacement worker under native Tips, not an open Game Menu.
+  const state = h.game.state.bind(h.game);
+  h.game.state = () => ({...state(), paused: true, control: 'paused'});
+  const sessionControl = h.game.sessionControl.bind(h.game);
+  h.game.sessionControl = async input => {
+    if (input.phase === 'briefing') return {status: 'briefing_queued'};
+    if (input.phase === 'hold') {
+      h.game.held = input.generation;
+      return {...h.game.state(), status: 'held', generation: input.generation};
+    }
+    return sessionControl(input);
+  };
+  await h.observe({event: 'start_applied', input_confirmed: true, scene: 'tips', ...h.photo()});
+  assert.deepEqual(s.challenge.requiredRoles, ['tactics', 'operator']);
+  assert.equal((await h.ready(old)).status, 'rejected');
+  assert.equal((await h.ready(prestart)).status, 'rejected');
+  await h.ready();
+  assert.equal(s.tipsCloseAuthorized, false);
+  await h.ready(s.challenge, 'tactics');
+  assert.equal(s.tipsCloseAuthorized, true);
+  h.game.state = state;
+  const result = await h.observe({event: 'tips_dismissed', input_confirmed: true, ...h.photo()});
+  assert.equal(result.status, 'playing', JSON.stringify(result));
+  assert.equal((await h.action()).result.status, 'applied');
+});
