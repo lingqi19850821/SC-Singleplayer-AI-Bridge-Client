@@ -6,41 +6,55 @@
 
 ## English
 
-Ask the team to take you to the Terran tutorial. Watch the briefing, choose when to start, then see how the agents coordinate as the mission unfolds. **SC Singleplayer AI Bridge Client** lets you do this with three AI agents in the original *StarCraft* 1.05 single-player campaign.
+Three AI agents play the original *StarCraft* 1.05 single-player campaign together, from building a base to commanding an army. You can talk to the team in plain language to set goals or ask how the mission is going.
 
-**Alpha · Windows x64 · Two computers · Build from source.** You supply the game, the [game API](https://github.com/lingqi19850821/SC-Singleplayer-AI-Bridge) and access to Codex. This repository contains the client source. The [AI build guide](docs/AI_BUILD_GUIDE.md) takes a coding assistant from both source checkouts to two local Windows packages.
+The [game API](https://github.com/lingqi19850821/SC-Singleplayer-AI-Bridge) lets the agents observe and control StarCraft. **SC Singleplayer AI Bridge Client** provides **Host**, which runs the team, and **Desktop**, the graphical interface where you talk to the agents and follow their decisions.
 
-[Build the client](docs/AI_BUILD_GUIDE.md) · [Player guide](docs/USER_GUIDE.md#english) · [Windows build reference](packaging/README.md)
+**Alpha · Two Windows x64 PCs on the same LAN · Build from source.** You supply the game, the API and a Codex account with model access.
 
-![Desktop showing the controls for the three roles](docs/assets/desktop-en.png)
+### How the team plays
 
-*Offline Desktop example with simulated connection and sign-in. All three models are selected. The roles have yet to start.*
+**Interaction** talks to you, reads the briefing and uses Computer Use to navigate menus with your permission. **Tactics** plans the mission from situation reports. **Operator** moves the camera, selects units, issues orders and checks the results through the API.
 
-### What runs where
+Suppose your army has just moved out when a base comes under attack. Tactics might call off the advance. Operator can move the camera to the alert, send nearby units back and check whether they arrive. In Desktop’s **Communication log**, you can read the order Tactics sent to Operator.
+
+- **Talk to the team.** Ask “What was our objective?” for a reminder. To change priorities, say “Tell Tactics to defend the base first.” Ordinary conversation stays with Interaction.
+- **What the AI can see.** An alert can mark the site of an attack while the attacker stays hidden in the fog of war. Operator can see the names and positions of your own units across the map and issue orders to selected units off screen.
+- **Learn from the game.** When the AI selects one unit and its panel stays stable for two seconds, it can learn the visible attributes. Learning abilities requires the normal command card of one of your own units. Once victory or defeat is confirmed, each agent reviews the mission and can keep its own notes for future games.
+- **Resume a saved mission.** Ask Interaction to save or load a game. When a save has matching AI context, the team can also recover the briefing and recent conversation.
+
+### Ask a coding assistant to build the client
+
+Give a coding assistant access to the Client and API source folders and the [build guide](docs/AI_BUILD_GUIDE.md). This assistant prepares the software before you create the three agents. You can copy this request.
+
+> Read `docs/AI_BUILD_GUIDE.md` in the Client repository. Check the tools on my game PC, build the API in its final folder, then build and check the Host and Desktop ZIPs. Tell me where the API and both ZIPs are, what passed or failed and what I still need to do.
+
+### Setup and build
+
+Keep StarCraft visible on the game PC. On the other PC you can chat, look up what the agents have learned and manage saves without switching away from the game.
 
 ```text
-Controller PC                         Game PC
-Desktop  <------ paired LAN ------>  Host  <------>  Codex (three roles)
-                                      ├─ Computer Use → menus and briefing
-                                      └─ Local API    → StarCraft 1.05
+Controller PC                 Game PC
+Desktop  ←── paired LAN ──→  Host  ←──→  Codex (three agents)
+                              ├─ Computer Use → menus and briefings
+                              └─ Local API    → StarCraft 1.05
 ```
 
-Desktop is where you talk to the team, inspect communications, read learned facts and role notes, and manage saves. Host runs the agents and coordinates game control. Keep the game screen available to Host. Each role can review a mission and keep its own notes for later games. The Operator works with visible terrain, the current selection, your army and permitted alerts. Fog, selection and time spent inspecting a panel matter. A new unit may need about two seconds of stable single selection before its capabilities are known.
+1. **Prepare the game PC.** Install the original 32-bit StarCraft 1.05 and native `codex.exe`. Codex needs internet access. Put the Client and API source folders side by side.
+2. **Build the API in place.** Follow the [API guide](https://github.com/lingqi19850821/SC-Singleplayer-AI-Bridge/blob/main/docs/AI_INTEGRATION_GUIDE.md) with Python 3.12 x64 and TinyCC x86. Keep the complete compiler in `.tools\tcc` under the API root for mission changes, loads and restarts.
+3. **Build both apps.** The [build guide](docs/AI_BUILD_GUIDE.md) covers Python dependencies, Node.js 24 x64, the .NET Framework C# compiler, the E5 search model and package checks. Extract the full Host ZIP on the game PC and the full Desktop ZIP on the controller PC. Keep each `_internal` folder beside its executable.
 
 ### First mission
 
-1. **Build once.** Follow the [build guide](docs/AI_BUILD_GUIDE.md). [Build the API](https://github.com/lingqi19850821/SC-Singleplayer-AI-Bridge/blob/main/docs/AI_INTEGRATION_GUIDE.md) in its final folder on the game PC. Extract the complete Host and Desktop packages you built on their respective PCs. Keep each `_internal` folder. Install Codex on the game PC. Host looks for the native `codex.exe` under `%LOCALAPPDATA%\OpenAI\Codex\bin\*` and then on `PATH`. Host includes Computer Use for menus and briefings. Respond to Computer Use requests in Desktop on the controller PC. Check which app the request would control on the game PC.
-2. **Set the two paths.** Open `SCAPI-Host.exe`. Choose the actual `StarCraft.exe` and the API root containing `scapi`, `tools` and `build/stage5`. If you move the game, select the executable again. The version notice is advisory.
-3. **Pair the computers.** Choose **Pair computers…** on Host and open `SCAPI-Desktop.exe` on the controller. Create each computer’s identity. Exchange only the exported public `.pem` files. Save the game PC’s LAN IPv4 and the same TCP port (default `47631`) on both.
-4. **Connect.** On the game PC, click **Start Host service**. If the bundled firewall tool asks which computer to allow, enter the **controller PC’s** LAN IPv4. Check the displayed program, addresses and port before approval. Reconnect from Desktop if needed. See [pairing and troubleshooting](docs/USER_GUIDE.md#english).
-5. **Create the team.** Desktop initializes the connection. Sign in to ChatGPT when prompted, refresh the model list if needed, select a model and reasoning effort for each role, then open StarCraft on the game PC. Leave it at the main menu and click **Create the three roles**. Confirm that Interaction has Computer Use.
-6. **Try the tutorial.** In Chat, send *“Take me to the Terran tutorial. Wait for my confirmation after the briefing.”* Once the briefing ends, click **Start mission** when it becomes available. Host waits for Tactics and Operator to be ready. Check the actual game screen and the Communication log for the first actions.
+#### Connect the PCs
 
-To take a break, ask Interaction to pause and wait for confirmation. To end the session, click **Stop now** and check the cleanup result. A timeout leaves the result unresolved. The [player guide](docs/USER_GUIDE.md#english) covers saving, resuming, role experience, history and recovery.
+1. Open `SCAPI-Host.exe` on the game PC. Select `StarCraft.exe` and the API root containing `scapi`, `tools` and `build/stage5`. The version notice is advisory. If the game moves, select the executable again.
+2. Click **Pair computers…** on Host and open `SCAPI-Desktop.exe` on the controller PC. Follow the [pairing instructions](docs/USER_GUIDE.md#english) to exchange only the exported public certificates. Enter the game PC’s LAN IPv4 address and the same TCP port (default `47631`) on both PCs and save the settings.
+3. Click **Start Host service** if needed. If Host asks which PC to allow through the firewall, enter the **controller PC’s** IPv4 address. Once Desktop connects, sign in to ChatGPT if prompted.
 
-### Suggested team
+#### Choose the models
 
-A starting point from the developer’s own sessions. Available models and efforts depend on the account. Choose from the live list before creating the team. The selections are locked for that session.
+Click **Refresh model list** in Desktop. Choose a model and reasoning effort for each role. These examples come from the developer’s own games. Use the options available to your account. Creating the team locks your choices for this session.
 
 | Role | Model | Effort | Why this choice |
 | --- | --- | --- | --- |
@@ -48,14 +62,33 @@ A starting point from the developer’s own sessions. Available models and effor
 | Tactics | `gpt-6.3-astra` | `xhigh` | Weighs trade-offs, plans from situation reports and revises the plan. |
 | Operator | `gpt-6.2-sol` | `medium` | Repeatedly checks selections and issues orders. A moderate effort balances deliberation with response time. |
 
+![Desktop showing the controls for the three roles](docs/assets/desktop-en.png)
+
+*Offline Desktop example with simulated connection and sign-in. All three models are selected. The roles have yet to start.*
+
+#### Start the Terran tutorial
+
+1. Open StarCraft on the game PC and leave it at the main menu. In Desktop, click **Create the three roles**. Check that Interaction has Computer Use. If Desktop asks for permission, review which app it would control on the game PC.
+2. In **Chat**, send “Go to the Terran tutorial. Read the briefing and tell me the objectives. Wait for my confirmation before starting.”
+3. After the briefing, click **Start mission** when available. Host checks that Tactics and Operator are ready. Wait for confirmation that the API has control, then check the game screen and the **Communication log** for the team’s first moves.
+
+To pause, ask Interaction to open the game menu. Wait for the menu to appear and for Interaction to confirm the pause. To end the session, click **Stop now** and check the result. If the request times out or the connection drops, check Host and the game. Confirm that the AI has released control before you start another session.
+
 <a id="history-on-the-game-computer"></a>
 
 ### Limits, cost and data
 
-- The target is unmodified 1.05. MOD compatibility is unverified. Use matching current API source, native bridge and loaders. Older `v63` builds can lack newer observations. Keep the full x86 TinyCC installation in `.tools\tcc` under the selected API root for mission changes, loads and restarts. Host uses an existing executable specified by `SCAPI_TCC` first, then `.tools\tcc\tcc.exe`. A temporary PowerShell setting will not carry over when you later double-click Host in Explorer.
+- **Compatibility.** Mod support is unverified. Build the native bridge and loaders from the same API revision you use with Host. Older `v63` builds can lack newer observations.
 - Three concurrent sessions share account limits. Long games can trigger context compaction or rate-limit waits. Host can pause play to protect the Operator during compaction. There is no reliable fixed cost per mission.
-- The game PC sends role inputs, including relevant text and screen content, to the model service. Local history can contain chats, logs and screen captures. Public Host defaults to cleanup at **1,024 MiB** of eligible history. Review **Settings… → History…** on Desktop. Saves, recovery data, knowledge and experience are protected from that cleanup.
+- The game PC sends role inputs, including relevant text and screen content, to the model service. Local history can contain chats, logs and screen captures. By default, the public version of Host starts cleanup at **1,024 MiB** of eligible history. Review **Settings… → History…** on Desktop. Saves, recovery data, knowledge and experience are protected from that cleanup.
 - [Local experience search](packaging/RAG_MODELS.md) uses a CPU model on Host. If it is unavailable, keyword search remains available. Voice input is optional. [Whisper Desktop](https://github.com/AtomicError/whisper-desktop/releases/tag/v3.0.1) and its [multilingual model](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-large-v3.bin) transcribe locally on the controller. Review the draft before sending it to Interaction.
+
+### Documentation
+
+- [Player guide](docs/USER_GUIDE.md#english) — Pairing, sign-in, saves, recovery and troubleshooting, including where Host looks for Codex and TinyCC (`SCAPI_TCC`).
+- [Build guide for coding assistants](docs/AI_BUILD_GUIDE.md) — Build the API and both Windows apps from source.
+- [Windows packaging](packaging/README.md) — Build options, ZIP contents and checks.
+- [Local search](packaging/RAG_MODELS.md) — Prepare and verify the Host’s multilingual E5 model.
 
 ### Credits
 
@@ -76,17 +109,32 @@ A starting point from the developer’s own sessions. Available models and effor
 
 ## 简体中文
 
-你可以请 AI 带你进入人族教学关，看完简报，决定何时开局。游戏开始后，你还能从交流记录里看到三个角色如何商量对策。**SC Singleplayer AI Bridge Client** 让三个 AI 角色分工协作，游玩原版《星际争霸》1.05 单人战役。
+三个 AI 角色自主游玩原版《星际争霸》1.05 单人战役，从建设基地到指挥部队都由 AI 完成。你可以用自然语言提出目标、询问进展。
 
-**Alpha 版 · Windows x64 · 两台电脑 · 从源码构建。** 你需要自备游戏、[游戏 API](https://github.com/lingqi19850821/SC-Singleplayer-AI-Bridge) 和可用的 Codex 账号。本仓库提供客户端源码。把[给 AI 的构建指南](docs/AI_BUILD_GUIDE.md)交给编程助手，它可以按步骤从两个仓库的源码构建两端的 Windows 包。
+[游戏 API](https://github.com/lingqi19850821/SC-Singleplayer-AI-Bridge) 提供观察战场和操作游戏的接口。**SC Singleplayer AI Bridge Client** 提供运行三个角色的宿主程序 **Host**，以及让你与 AI 对话、查看决策过程的图形界面 **Desktop**。
 
-[源码构建](docs/AI_BUILD_GUIDE.md) · [操作手册](docs/USER_GUIDE.md#simplified-chinese) · [Windows 构建参考](packaging/README.md)
+**Alpha 版 · 同一局域网内的两台 Windows x64 电脑 · 从源码构建。** 你需要自备游戏、API 和可用的 Codex 账号。
 
-![Desktop 三角色配置界面](docs/assets/desktop-zh-Hans.png)
+### 核心特性
 
-*Desktop 离线示例。连接和登录状态为模拟数据，已选好三个模型，尚未创建角色。*
+**交流组**与你对话，阅读任务简报，并通过 Computer Use 操作你授权的菜单。**战术组**根据战况制定计划。**操作组**通过游戏 API 移动镜头、选择单位、下达指令并检查结果。
 
-### 两台电脑怎样配合
+比如，部队刚出发，基地就传来遇袭警报。战术组可能决定暂缓进攻，操作组随即把镜头移到警报位置，调附近的部队回防，再确认援军是否抵达。你可以在 Desktop 的「交流记录」里查看战术组发给操作组的回防指令。
+
+- **用自然语言参与。** 想回顾简报，可以问「这关的任务目标是什么？」想改变优先级，可以说「请转告战术组，先守住基地」。日常对话只留在交流组。
+- **AI 能看到什么？** 警报能指出哪里遇袭，攻击者仍可能藏在战争迷雾中。操作组能查看全图己方单位的名称和位置，也能给已经选中的屏外单位下令。
+- **从观察和复盘中学习。** AI 单独选中一个单位，等面板稳定两秒，就能学习可见属性。学习单位能力还需要看到己方单位的常规命令卡。确认胜负后，三个角色分别复盘，可以把各自的经验记下来，供以后对局查阅。
+- **存档续玩。** 你可以请交流组存档或读档。如果存档有匹配的 AI 上下文，读档时还能恢复任务简报和近期对话。
+
+### 让 AI 帮你构建
+
+如果你不熟悉编程，可以把 Client 和 API 两个仓库的源码和[构建指南（英文）](docs/AI_BUILD_GUIDE.md)交给 AI 编程助手。它负责准备软件，游戏里的三个角色稍后再创建。下面这段话可以直接复制给它。
+
+> 请先阅读 Client 仓库里的 `docs/AI_BUILD_GUIDE.md`。检查我的游戏电脑上是否备齐工具，在最终使用的目录编译 API，再构建并检查 Host 和 Desktop 两个压缩包。告诉我 API 目录和两个压缩包的位置、各项检查的结果，以及我还需要做什么。
+
+### 环境与构建
+
+游戏电脑运行 Host 和《星际争霸》，请保持游戏画面可见。你在另一台电脑上用 Desktop 聊天、查阅 AI 学到的资料、管理存档，不用切出游戏。
 
 ```text
 操作电脑                      游戏电脑
@@ -95,22 +143,21 @@ Desktop  ←── 局域网配对 ──→  Host  ←──→  Codex（三个
                               └─ 本地 API     → 星际争霸 1.05
 ```
 
-在 Desktop 上，你可以与 AI 对话、查看角色间的交流、查询已学知识和各自的经验、管理存档。Host 负责运行三个角色并协调游戏控制权。请让游戏画面保持可见。各角色可以复盘并把经验留给以后的对局。操作角色根据可见地形、实际选区、己方名单和允许的提醒行动。迷雾和观察时间都会影响判断。例如，遇到陌生单位时，通常要保持单选面板稳定约两秒，才能学到它的能力。
+1. **准备游戏电脑。** 安装原版《星际争霸》1.05（32 位）和原生 `codex.exe`。Codex 需要联网。把 Client 和 API 两个源码目录放在同一父目录下。
+2. **编译 API。** 按 [API 接入指南](https://github.com/lingqi19850821/SC-Singleplayer-AI-Bridge/blob/main/docs/AI_INTEGRATION_GUIDE.md)，用 Python 3.12 x64 和 TinyCC x86 在最终使用的目录编译。请在 API 根目录的 `.tools\tcc` 下保留完整的编译器，跨关、读档和重开时还会用到。
+3. **构建两端程序。** 按[构建指南](docs/AI_BUILD_GUIDE.md)准备 Python 依赖、Node.js 24 x64、.NET Framework 的 C# 编译器和 E5 检索模型，生成并检查两个压缩包。将 Host 完整解压到游戏电脑，Desktop 完整解压到操作电脑，保留各自程序旁的 `_internal` 文件夹。
 
 ### 快速开始
 
-1. **构建客户端。** 按[构建指南](docs/AI_BUILD_GUIDE.md)操作。在游戏电脑上，把 [API 编译](https://github.com/lingqi19850821/SC-Singleplayer-AI-Bridge/blob/main/docs/AI_INTEGRATION_GUIDE.md)到最终使用的目录。将生成的 Host 和 Desktop 包分别完整解压到对应电脑，保留各自的 `_internal` 文件夹。在游戏电脑上安装 Codex。Host 先在 `%LOCALAPPDATA%\OpenAI\Codex\bin\*` 下查找原生 `codex.exe`，再查 `PATH`。菜单和简报所需的 Computer Use 随 Host 提供。如果需要授权，请在操作电脑的 Desktop 中确认或拒绝请求。请求访问的程序在游戏电脑上运行。
-2. **指定两个路径。** 打开 `SCAPI-Host.exe`，选择实际使用的 `StarCraft.exe`，再选择同时包含 `scapi`、`tools` 和 `build/stage5` 的 API 根文件夹。游戏移到别处后重新选择 EXE 即可。版本识别结果仅作提示。
-3. **双机配对。** 在 Host 点「双机配对…」，在操作电脑打开 `SCAPI-Desktop.exe`。两边各自生成本机身份，只交换导出的公有证书 `.pem`。两边都填写游戏电脑的局域网 IPv4 和同一个 TCP 端口（默认 `47631`），然后保存。
-4. **建立连接。** 在游戏电脑的 Host 中点「启动后台」。如果内置防火墙工具询问放行哪台电脑，此处填**操作电脑**的局域网 IPv4。核对程序、地址和端口后再批准。必要时在 Desktop 重新连接。详见[配对和排错](docs/USER_GUIDE.md#simplified-chinese)。
-5. **创建角色。** Desktop 会初始化连接。按提示登录 ChatGPT，必要时点「刷新可用模型」。为每个角色选择模型和推理强度。在游戏电脑上打开游戏，停在主菜单，再点「按所选配置创建三个角色」。确认交流角色的 Computer Use 可用。
-6. **试一局教学关。** 在「交流」里发送「请带我进入人族教学关，简报结束后等我确认。」等简报结束、「开始本关」按钮可用时再点击。Host 会等待战术和操作两个角色就绪。通过实际游戏画面和「交流记录」查看开局进展。
+#### 连接两台电脑
 
-想暂时离开，可请交流角色暂停游戏，等它确认。要结束整个会话，点「立即停止」并查看收尾结果。超时表示结果仍未确认。存档续玩、角色经验、历史记录和故障恢复见[操作手册](docs/USER_GUIDE.md#simplified-chinese)。
+1. 在游戏电脑打开 `SCAPI-Host.exe`，选择实际使用的 `StarCraft.exe` 和同时包含 `scapi`、`tools`、`build/stage5` 的 API 根目录。版本识别结果仅作提示。游戏移到别处后重新选择 EXE 即可。
+2. 在 Host 点「双机配对…」，在操作电脑打开 `SCAPI-Desktop.exe`。按[操作手册](docs/USER_GUIDE.md#simplified-chinese)配对，只交换导出的公有证书。两端都填游戏电脑的局域网 IPv4 地址和同一个 TCP 端口（默认 `47631`），然后保存。
+3. 如果 Host 尚未启动，点「启动后台」。若防火墙工具询问允许哪台电脑连接，填**操作电脑**的 IPv4 地址。等 Desktop 连上后，按提示登录 ChatGPT。
 
-### 推荐角色配置
+#### 选择角色配置
 
-下面这套搭配来自开发者的实际游玩记录，可作为起点。可用型号和推理强度以账号当前返回的列表为准。创建角色前选好配置，本次会话期间配置会锁定。
+在 Desktop 点「刷新可用模型」，为每个角色选择模型和推理强度。下表是开发者实际游玩时用过的搭配，可供参考。请以你的账号当前可选的配置为准。创建角色后，本次会话的配置就会锁定。
 
 | 角色 | 模型 | 推理强度 | 选择理由 |
 | --- | --- | --- | --- |
@@ -118,12 +165,31 @@ Desktop  ←── 局域网配对 ──→  Host  ←──→  Codex（三个
 | 战术 | `gpt-6.3-astra` | `xhigh` | 需要根据战况摘要权衡取舍、制定计划并随局势调整。 |
 | 操作 | `gpt-6.2-sol` | `medium` | 反复核对选区并下达命令，中等推理强度兼顾判断和响应速度。 |
 
+![Desktop 三角色配置界面](docs/assets/desktop-zh-Hans.png)
+
+*Desktop 离线示例。连接和登录状态为模拟数据，已选好三个模型，尚未创建角色。*
+
+#### 试一局人族教学关
+
+1. 在游戏电脑打开《星际争霸》，停在主菜单。在 Desktop 点「按所选配置创建三个角色」，确认交流组的 Computer Use 可用。收到授权请求时，请核对它要操作的是游戏电脑上的哪个程序。
+2. 在「交流」里发送「进入人族战役教学关，读完简报后告诉我任务目标，等我确认再开始。」
+3. 简报结束后，等「开始本关」按钮可用再点击。Host 会检查战术组和操作组是否就绪。等系统确认 API 已接管，再对照游戏画面和「交流记录」查看 AI 的开局行动。
+
+想暂停时，请交流组打开游戏菜单，等菜单出现并收到确认。要结束会话，点「立即停止」并查看收尾结果。超时或断线时，可能还无法确认 AI 是否已交还控制权。请先检查 Host 和游戏画面，确认停止后再开始新会话。
+
 ### 已知限制、消耗与数据
 
-- 面向原版 1.05，MOD 兼容性未经验证。请配套使用当前 API 源码、原生桥和加载器。较早的 `v63` 构建可能缺少新观察能力。为便于跨关、读档和重开，请在所选 API 根目录的 `.tools\tcc` 下保留完整的 x86 TinyCC。Host 优先使用 `SCAPI_TCC` 指向的现有程序，其次查找 `.tools\tcc\tcc.exe`。以后从资源管理器双击启动 Host 时，PowerShell 里的临时设置不会生效。
+- **版本兼容。** MOD 兼容性未经验证。请用当前 API 源码编译配套的原生桥和加载器。较早的 `v63` 构建可能缺少新观察能力。
 - 三个角色并行使用账号额度。长局可能遇到上下文压缩或限流等待。操作角色压缩上下文期间，Host 可能暂停游戏。每关没有可靠的固定费用估计。
 - 游戏电脑会将角色需要的文字、画面等输入发送给模型服务。本地历史可能包含对话、日志和画面截图。公开版 Host 默认在可清理历史达到 **1,024 MiB** 时启动清理。可在 Desktop 的「设置… → 历史记录…」查看。存档、恢复数据、知识和经验不在清理范围内。
 - [本地经验检索](packaging/RAG_MODELS.md)在 Host 上使用 CPU 模型，模型不可用时仍可用关键词查询。语音输入可选。[Whisper Desktop](https://github.com/AtomicError/whisper-desktop/releases/tag/v3.0.1) 和[多语种模型](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-large-v3.bin)在操作电脑上本地转写。核对草稿后再发给交流角色。
+
+### 文档导航
+
+- [操作手册](docs/USER_GUIDE.md#simplified-chinese)涵盖双机配对、登录、存档续玩和故障恢复，也说明 Host 如何查找 Codex 和 TinyCC（`SCAPI_TCC`）。
+- [给编程助手的构建指南（英文）](docs/AI_BUILD_GUIDE.md)从源码开始，逐步编译 API 并构建两端程序。
+- [Windows 打包说明（英文）](packaging/README.md)列出构建选项、压缩包内容和检查方法。
+- [本地检索说明（英文）](packaging/RAG_MODELS.md)介绍如何准备和验证 Host 的多语种 E5 模型。
 
 ### 鸣谢
 
@@ -144,41 +210,55 @@ Desktop  ←── 局域网配对 ──→  Host  ←──→  Codex（三个
 
 ## 繁體中文
 
-你可以請 AI 帶你進入人族教學關，看完簡報，決定何時開局。遊戲開始後，還能從交流記錄看到三個角色如何商量對策。**SC Singleplayer AI Bridge Client** 讓三個 AI 角色分工合作，遊玩原版《星海爭霸》1.05 單人戰役。
+三個 AI 角色自主遊玩原版《星海爭霸》1.05 單人戰役，從建設基地到指揮部隊都由 AI 負責。你可以用自然語言提出目標、詢問進度。
 
-**Alpha 版 · Windows x64 · 兩台電腦 · 從原始碼建置。** 你需要自備遊戲、[遊戲 API](https://github.com/lingqi19850821/SC-Singleplayer-AI-Bridge) 和可用的 Codex 帳號。本儲存庫提供用戶端原始碼。把[給 AI 的建置指南](docs/AI_BUILD_GUIDE.md)交給程式設計助手，它可以從兩個儲存庫的原始碼建置兩端的 Windows 套件。
+[遊戲 API](https://github.com/lingqi19850821/SC-Singleplayer-AI-Bridge) 提供觀察戰場和操作遊戲的介面。**SC Singleplayer AI Bridge Client** 提供執行三個角色的主機程式 **Host**，以及讓你與 AI 對話、查看決策過程的圖形介面 **Desktop**。
 
-[原始碼建置](docs/AI_BUILD_GUIDE.md) · [操作手冊](docs/USER_GUIDE.md#traditional-chinese) · [Windows 建置參考](packaging/README.md)
+**Alpha 版 · 同一區域網路內的兩台 Windows x64 電腦 · 從原始碼建置。** 你需要自備遊戲、API 和可用的 Codex 帳號。
 
-![Desktop 三個角色的設定畫面](docs/assets/desktop-zh-Hant.png)
+### 核心功能
 
-*Desktop 離線範例。連線和登入狀態為模擬資料，已選好三個模型，尚未建立角色。*
+**交流組**和你對話，閱讀任務簡報，並透過 Computer Use 操作你授權的選單。**戰術組**根據戰況制定計畫。**操作組**透過遊戲 API 移動鏡頭、選取單位、下達指令並檢查結果。
 
-### 兩台電腦如何配合
+例如，部隊剛出發，基地就傳來遇襲警報。戰術組可能決定暫緩進攻，操作組隨即把鏡頭移到警報位置，調附近的部隊回防，再確認援軍是否抵達。你可以在 Desktop 的「交流記錄」裡查看戰術組發給操作組的回防指令。
+
+- **用自然語言參與。** 想回顧簡報，可以問「這關的任務目標是什麼？」想調整優先順序，可以說「請轉告戰術組，先守住基地」。日常對話只留在交流組。
+- **AI 能看到什麼？** 警報能指出哪裡遇襲，攻擊者仍可能藏在戰爭迷霧中。操作組能查看全圖己方單位的名稱和位置，也能對已選取但移出畫面的單位下令。
+- **從觀察與戰後檢討中學習。** AI 單獨選取一個單位，等面板穩定兩秒，就能學習可見屬性。學習單位能力還需要看到己方單位的一般指令卡。確認勝負後，三個角色分別回顧這場對局，可以把各自的經驗記下來，供日後查閱。
+- **存檔續玩。** 你可以請交流組存檔或讀檔。如果存檔有相符的 AI 上下文，讀檔時也能還原任務簡報和近期對話。
+
+### 讓 AI 幫你建置
+
+如果你不熟悉程式設計，可以把 Client 和 API 兩個儲存庫的原始碼和[建置指南（英文）](docs/AI_BUILD_GUIDE.md)交給 AI 程式設計助手。它負責準備軟體，遊戲裡的三個角色稍後再建立。下面這段話可以直接複製給它。
+
+> 請先閱讀 Client 儲存庫裡的 `docs/AI_BUILD_GUIDE.md`。檢查我的遊戲電腦上是否備齊工具，在最終使用的目錄編譯 API，再建置並檢查 Host 和 Desktop 兩個壓縮檔。告訴我 API 目錄和兩個壓縮檔的位置、各項檢查的結果，以及我還需要做什麼。
+
+### 環境與建置
+
+遊戲電腦執行 Host 和《星海爭霸》，請保持遊戲畫面可見。你在另一台電腦上用 Desktop 聊天、查閱 AI 學到的資料、管理存檔，不用切換遊戲視窗。
 
 ```text
 操作電腦                      遊戲電腦
-Desktop  ←── 區域網路配對 ──→ Host  ←──→  Codex（三個角色）
+Desktop  ←─ 區域網路配對 ─→  Host  ←──→  Codex（三個角色）
                               ├─ Computer Use → 選單和簡報
                               └─ 本機 API     → 星海爭霸 1.05
 ```
 
-在 Desktop 上，你可以與 AI 對話、查看角色間的交流、查詢已學知識和各自的經驗、管理存檔。Host 負責執行三個角色並協調遊戲控制權。請讓遊戲畫面保持可見。各角色可以回顧這一關，把經驗留給以後的對局。操作角色根據可見地形、實際選取的單位、己方名單和允許的提醒行動。迷霧和觀察時間都會影響判斷。例如，遇到陌生單位時，通常要保持單選面板穩定約兩秒，才能學到它的能力。
+1. **準備遊戲電腦。** 安裝原版《星海爭霸》1.05（32 位元）和原生 `codex.exe`。Codex 需要連上網際網路。把 Client 和 API 兩個原始碼資料夾放在同一個上層目錄下。
+2. **編譯 API。** 請依照 [API 整合指南](https://github.com/lingqi19850821/SC-Singleplayer-AI-Bridge/blob/main/docs/AI_INTEGRATION_GUIDE.md)，用 Python 3.12 x64 和 TinyCC x86 在最終使用的目錄編譯。請在 API 根目錄的 `.tools\tcc` 下保留完整的編譯器，跨關、讀檔和重開時還會用到。
+3. **建置兩端程式。** 依照[建置指南](docs/AI_BUILD_GUIDE.md)準備所需的 Python 套件、Node.js 24 x64、.NET Framework 的 C# 編譯器和 E5 搜尋模型，產生並檢查兩個壓縮檔。將 Host 完整解壓縮到遊戲電腦，Desktop 完整解壓縮到操作電腦，保留各自程式旁的 `_internal` 資料夾。
 
 ### 快速開始
 
-1. **建置用戶端。** 請依照[建置指南](docs/AI_BUILD_GUIDE.md)操作。在遊戲電腦上，把 [API 編譯](https://github.com/lingqi19850821/SC-Singleplayer-AI-Bridge/blob/main/docs/AI_INTEGRATION_GUIDE.md)到最終使用的目錄。將產生的 Host 和 Desktop 套件分別完整解壓縮到對應電腦，保留各自的 `_internal` 資料夾。在遊戲電腦上安裝 Codex。Host 先在 `%LOCALAPPDATA%\OpenAI\Codex\bin\*` 下尋找原生 `codex.exe`，再查 `PATH`。選單和簡報所需的 Computer Use 隨 Host 提供。如需授權，請在操作電腦的 Desktop 中確認或拒絕要求。要求存取的程式在遊戲電腦上執行。
-2. **指定兩個路徑。** 開啟 `SCAPI-Host.exe`，選擇實際使用的 `StarCraft.exe`，再選擇同時包含 `scapi`、`tools` 和 `build/stage5` 的 API 根資料夾。遊戲移到別處後重新選擇 EXE 即可。版本辨識結果僅供參考。
-3. **雙機配對。** 在 Host 點「雙機配對…」，在操作電腦開啟 `SCAPI-Desktop.exe`。兩端各自產生本機身分，只交換匯出的公開憑證 `.pem`。兩邊都填寫遊戲電腦的區域網路 IPv4 和同一個 TCP 連接埠（預設 `47631`），然後儲存。
-4. **建立連線。** 在遊戲電腦的 Host 中點「啟動背景服務」。若內建防火牆工具詢問要允許哪台電腦連線，此處填**操作電腦**的區域網路 IPv4。核對程式、位址和連接埠後再核准。必要時在 Desktop 重新連線。詳見[配對與疑難排解](docs/USER_GUIDE.md#traditional-chinese)。
-5. **建立角色。** Desktop 會初始化連線。依提示登入 ChatGPT，必要時點「刷新可用模型」。為每個角色選擇模型和推理強度。在遊戲電腦上啟動遊戲，停在主選單，再點「按所選配置創建三個角色」。確認交流角色可以使用 Computer Use。
-6. **試一局教學關。** 在「交流」裡傳送「請帶我進入人族教學關，簡報結束後等我確認。」等簡報結束、「開始本關」按鈕可用時再點選。Host 會等待戰術和操作兩個角色就緒。從實際遊戲畫面和「交流記錄」查看開局進度。
+#### 連接兩台電腦
 
-想暫時離開，可以請交流角色暫停遊戲，等它確認。要結束整個工作階段，點「立即停止」並查看收尾結果。逾時表示結果仍未確認。存檔續玩、角色經驗、歷史記錄和故障復原請見[操作手冊](docs/USER_GUIDE.md#traditional-chinese)。
+1. 在遊戲電腦開啟 `SCAPI-Host.exe`，選擇實際使用的 `StarCraft.exe` 和同時包含 `scapi`、`tools`、`build/stage5` 的 API 根目錄。版本辨識結果僅供參考。遊戲移到別處後重新選擇 EXE 即可。
+2. 在 Host 按「雙機配對…」，在操作電腦開啟 `SCAPI-Desktop.exe`。依照[操作手冊](docs/USER_GUIDE.md#traditional-chinese)配對，只交換匯出的公開憑證。兩端都填遊戲電腦的區域網路 IPv4 位址和同一個 TCP 連接埠（預設 `47631`），然後儲存。
+3. 如果 Host 尚未啟動，按「啟動背景服務」。若防火牆工具詢問允許哪台電腦連線，填**操作電腦**的 IPv4 位址。等 Desktop 連上後，依提示登入 ChatGPT。
 
-### 建議角色設定
+#### 選擇角色設定
 
-以下搭配來自開發者的實際遊玩記錄，可作為起點。可用型號和推理強度以帳號當下傳回的清單為準。建立角色前選好設定，本次工作階段期間設定會鎖定。
+在 Desktop 按「刷新可用模型」，為每個角色選擇模型和推理強度。下表是開發者實際遊玩時用過的搭配，可供參考。請以你的帳號目前可用的選項為準。建立角色後，這次工作階段的設定就會鎖定。
 
 | 角色 | 模型 | 推理強度 | 選擇理由 |
 | --- | --- | --- | --- |
@@ -186,12 +266,31 @@ Desktop  ←── 區域網路配對 ──→ Host  ←──→  Codex（三�
 | 戰術 | `gpt-6.3-astra` | `xhigh` | 需要根據戰況摘要權衡取捨、制定計畫並隨局勢調整。 |
 | 操作 | `gpt-6.2-sol` | `medium` | 反覆核對選取的單位並下達命令，中等推理強度兼顧判斷和反應速度。 |
 
+![Desktop 三個角色的設定畫面](docs/assets/desktop-zh-Hant.png)
+
+*Desktop 離線範例。連線和登入狀態為模擬資料，已選好三個模型，尚未建立角色。*
+
+#### 試玩人族教學關
+
+1. 在遊戲電腦開啟《星海爭霸》，停在主選單。在 Desktop 按「按所選配置創建三個角色」，確認交流組可以使用 Computer Use。收到授權要求時，請確認它要操作的是遊戲電腦上的哪個程式。
+2. 在「交流」裡傳送「進入人族戰役教學關，讀完簡報後告訴我任務目標，等我確認再開始。」
+3. 簡報結束後，等「開始本關」按鈕可用再按下。Host 會檢查戰術組和操作組是否就緒。等系統確認 API 已接管，再對照遊戲畫面和「交流記錄」查看 AI 開局時的行動。
+
+想暫停時，請交流組開啟遊戲選單，等選單出現並收到確認。要結束工作階段，按「立即停止」並查看結果。逾時或斷線時，可能還無法確認 AI 是否已交還控制權。請先檢查 Host 和遊戲畫面，確認停止後再開始新的工作階段。
+
 ### 已知限制、用量與資料
 
-- 適用於原版 1.05，MOD 相容性未經驗證。請搭配使用目前的 API 原始碼、原生橋接程式和載入器。較早的 `v63` 版本可能缺少新的觀察能力。為方便跨關、讀檔和重開，請在所選 API 根目錄的 `.tools\tcc` 下保留完整的 x86 TinyCC。Host 優先使用 `SCAPI_TCC` 指向的現有程式，其次尋找 `.tools\tcc\tcc.exe`。日後從檔案總管按兩下啟動 Host 時，PowerShell 裡的暫時設定不會生效。
+- **版本相容性。** MOD 相容性未經驗證。請用目前的 API 原始碼編譯配套的原生橋接程式和載入器。較早的 `v63` 版本可能缺少新的觀察能力。
 - 三個角色同時使用帳號額度。長時間遊玩可能遇到上下文壓縮或流量限制。操作角色壓縮上下文期間，Host 可能會暫停遊戲。每關沒有可靠的固定費用估計。
 - 遊戲電腦會將角色需要的文字、畫面等輸入傳送給模型服務。本機歷史記錄可能包含對話、日誌和螢幕擷取畫面。公開版 Host 預設在可清理的歷史記錄達到 **1,024 MiB** 時開始清理。可在 Desktop 的「設定… → 歷史記錄…」查看。存檔、復原資料、知識和經驗不在清理範圍內。
 - [本機經驗搜尋](packaging/RAG_MODELS.md)在 Host 上使用 CPU 模型，模型無法使用時仍可用關鍵字查詢。語音輸入為選用功能。[Whisper Desktop](https://github.com/AtomicError/whisper-desktop/releases/tag/v3.0.1) 和[多語言模型](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-large-v3.bin)在操作電腦上進行本機轉錄。核對草稿後再傳給交流角色。
+
+### 文件導覽
+
+- [操作手冊](docs/USER_GUIDE.md#traditional-chinese)涵蓋雙機配對、登入、存檔續玩與疑難排解，也說明 Host 如何尋找 Codex 和 TinyCC（`SCAPI_TCC`）。
+- [給程式設計助手的建置指南（英文）](docs/AI_BUILD_GUIDE.md)從原始碼開始，逐步編譯 API 並建置兩端程式。
+- [Windows 封裝說明（英文）](packaging/README.md)列出建置選項、壓縮檔內容和檢查方法。
+- [本機搜尋說明（英文）](packaging/RAG_MODELS.md)介紹如何準備和驗證 Host 的多語言 E5 模型。
 
 ### 鳴謝
 
