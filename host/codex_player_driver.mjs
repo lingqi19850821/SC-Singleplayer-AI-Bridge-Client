@@ -111,7 +111,7 @@ export class AppServerRpc extends EventEmitter {
   respond(id,result) {this.send({id,result});}
   async initialize() {
     const result=await this.request('initialize',{
-      clientInfo:{name:'sapi',title:'SAPI Alpha',version:'alpha'},
+      clientInfo:{name:'scapi',title:'SCAPI Beta',version:'0.1.0-beta.1'},
       capabilities:{experimentalApi:true,explicitGatewayOauth:true,mcpServerOpenaiFormElicitation:true}});
     this.notify('initialized');return result;
   }

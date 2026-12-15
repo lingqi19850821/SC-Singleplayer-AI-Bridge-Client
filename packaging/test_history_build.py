@@ -41,7 +41,7 @@ class HistoryBuild(unittest.TestCase):
             placeholders.extend(["_internal/runtime/python/python.exe", "_internal/runtime/SCAPI-Firewall.exe"])
             placeholders.extend("_internal/runtime/rag/" + name for name in builder.RAG_REQUIRED)
         else:
-            placeholders.extend(["SAPI Voice Worker.exe", "_internal/shared/remote_frontend.mjs"])
+            placeholders.extend(["SCAPI Voice Worker.exe", "_internal/shared/remote_frontend.mjs"])
         data = io.BytesIO()
         with ZipFile(data, "w") as fixture:
             fixture.writestr(f"{stem}/source.zip", source.getvalue())

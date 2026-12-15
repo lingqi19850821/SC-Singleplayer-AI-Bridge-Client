@@ -244,7 +244,7 @@ def run_offline_smoke(report_path):
         "settings_button_exists": hasattr(window, "settings_button"),
         "pairing_window_visible": setup.isVisible(),
         "five_player_tabs": window.tabs.count() == 5,
-        "voice_worker_exists": (Path(sys.executable).with_name("SAPI Voice Worker.exe").is_file()
+        "voice_worker_exists": (Path(sys.executable).with_name("SCAPI Voice Worker.exe").is_file()
                                 if getattr(sys, "frozen", False) else True),
         "window_visible": window.isVisible(),
         "remote_mode": bool(window.remote_mode),

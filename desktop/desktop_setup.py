@@ -56,7 +56,7 @@ class IdentityRunner(QObject):
         "identity_public_private_mismatch": "本机身份文件不匹配。请保留现有文件并联系维护者处理。",
         "pairing_required": "请先完成此台式机身份准备和笔记本身份文件导入。",
         "local_identity_required": "请先生成此台式机的身份。",
-        "certificate_name_mismatch": "所选文件不是 SAPI Alpha 的设备身份，请选择笔记本导出的文件。",
+        "certificate_name_mismatch": "所选文件不是 SCAPI Beta 的设备身份，请选择笔记本导出的文件。",
         "public_certificate_extension_required": "请选择 .pem 格式的公有身份文件。",
         "EEXIST": "目标文件已存在。请另选名称保存，避免覆盖原身份文件。",
         "ENOENT": "找不到所选文件。请确认文件仍在原位置后重试。",
@@ -93,7 +93,7 @@ class IdentityRunner(QObject):
         process.setWorkingDirectory(str(self.script.parent))
         process.readyReadStandardOutput.connect(lambda: self._read(process, False))
         process.readyReadStandardError.connect(lambda: self._read(process, True))
-        process.errorOccurred.connect(lambda error: self._fail("无法启动本地准备程序。请重新完整解压 SAPI Alpha。")
+        process.errorOccurred.connect(lambda error: self._fail("无法启动本地准备程序。请重新完整解压 SCAPI Beta。")
                                      if process is self.process and error == QProcess.ProcessError.FailedToStart else None)
         process.finished.connect(lambda code, status: self._finished(process, code, status))
         payload = json.dumps(request, ensure_ascii=False).encode("utf-8")
@@ -138,7 +138,7 @@ class IdentityRunner(QObject):
             if code or status != QProcess.ExitStatus.NormalExit or not isinstance(value.get("result"), dict):
                 raise ValueError()
         except (ValueError, UnicodeError):
-            self._fail("本地准备程序未正常完成。请重新完整解压 SAPI Alpha 后重试。")
+            self._fail("本地准备程序未正常完成。请重新完整解压 SCAPI Beta 后重试。")
             return
         except RuntimeError as error:
             self._fail(str(error))
@@ -173,7 +173,7 @@ class DesktopSetupDialog(QDialog):
         self.runner = runner
         self.state = dict(initial_status or {})
         self.connection_config_path = ""
-        self.setWindowTitle(translate("SAPI Alpha · 连接设置"))
+        self.setWindowTitle(translate("SCAPI Beta · 连接设置"))
         self.resize(580, 410)
         layout = QVBoxLayout(self)
         introduction = QLabel("首次使用，请按顺序将此台式机与笔记本配对。\n只传身份文件，不传私钥。")
@@ -261,7 +261,7 @@ class DesktopSetupDialog(QDialog):
 
     def export_identity(self):
         path, _ = QFileDialog.getSaveFileName(self, translate("导出台式机身份文件"),
-                                              translate("SAPI-台式机身份.pem"), translate("身份文件 (*.pem)"))
+                                              translate("SCAPI-台式机身份.pem"), translate("身份文件 (*.pem)"))
         if path:
             self.perform("export_public", path=str(Path(path).resolve()))
 

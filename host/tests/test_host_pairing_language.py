@@ -70,11 +70,11 @@ class PairingLanguageTest(unittest.TestCase):
     def test_pairing_flow(self):
         for language, title, save, file_filter, host_file, import_title in (
             ("en", "Connection settings", "Save connection settings", "Identity files (*.pem)",
-             "SAPI-Host.pem", "Select Desktop identity file"),
+             "SCAPI-Host.pem", "Select Desktop identity file"),
             ("zh-Hans", "连接设置", "保存连接设置", "身份文件 (*.pem)",
-             "SAPI-游戏电脑身份.pem", "选择操作电脑身份文件"),
+             "SCAPI-游戏电脑身份.pem", "选择操作电脑身份文件"),
             ("zh-Hant", "連線設定", "儲存連線設定", "身分檔案 (*.pem)",
-             "SAPI-遊戲電腦身分.pem", "選擇操作電腦身分檔案"),
+             "SCAPI-遊戲電腦身分.pem", "選擇操作電腦身分檔案"),
         ):
             with self.subTest(language=language):
                 dialog = self.make_dialog(language=language)

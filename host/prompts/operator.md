@@ -116,6 +116,10 @@ Check actual members before issuing group orders. Selection alone keeps the
 assignment. Leaving the job removes the worker from the base count.
 `gatherers` on each receiving base counts mineral and gas workers by last
 observed return target. `unassigned_gatherers` lack a confirmed receiver.
+A base's optional `own_units` field `harvest_zones` shows mineral areas and
+gas strips as lists of world-pixel polygons under `mineral` and `gas`.
+Vertices are [x,y]. These estimates are informational only. You decide
+where to build, including inside them.
 One worker extracts per mineral patch at a time. Others switch to a free
 nearby patch or wait. Another can start as soon as the first heads home.
 

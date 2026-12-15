@@ -29,6 +29,8 @@ from tools.native_episode_artifacts import episode_spec, build_episode_candidate
 
 CANDIDATE=cleanup.CANDIDATE
 NEXT_CANDIDATE=cleanup.NEXT_CANDIDATE
+PRIOR_V63_CANDIDATE=getattr(cleanup,'PRIOR_V63_CANDIDATE',None)
+PRIOR_V63_NEXT_CANDIDATE=getattr(cleanup,'PRIOR_V63_NEXT_CANDIDATE',None)
 PRIOR_V62_CANDIDATE=getattr(cleanup,'PRIOR_V62_CANDIDATE',None)
 PRIOR_V62_NEXT_CANDIDATE=getattr(cleanup,'PRIOR_V62_NEXT_CANDIDATE',None)
 PRIOR_V61_CANDIDATE=getattr(cleanup,'PRIOR_V61_CANDIDATE',None)
@@ -63,6 +65,10 @@ module_entry_for_api=cleanup.module_entry_for_api
 approved_candidate=cleanup.approved_candidate
 
 LOADER_ROOT=ROOT/'build/stage5'
+V65_LOADER=LOADER_ROOT/'stage5_loader_v65_selected_path.exe'
+V65_NEXT_LOADER=LOADER_ROOT/'stage5_loader_v65_next_episode.exe'
+V64_LOADER=LOADER_ROOT/'stage5_loader_v64_selected_path.exe'
+V64_NEXT_LOADER=LOADER_ROOT/'stage5_loader_v64_next_episode.exe'
 V63_LOADER=LOADER_ROOT/'stage5_loader_v63_selected_path.exe'
 V63_NEXT_LOADER=LOADER_ROOT/'stage5_loader_v63_next_episode.exe'
 V62_LOADER=LOADER_ROOT/'stage5_loader_v62_selected_path.exe'
@@ -91,31 +97,51 @@ PRIOR_V51_LOADER=LOADER_ROOT/'stage5_loader_v51_perception_fixes.exe'
 PRIOR_V51_NEXT_LOADER=LOADER_ROOT/'stage5_loader_v51_next_episode.exe'
 PRIOR_V49_LOADER=LOADER_ROOT/'stage5_loader_v49_minimap_ping.exe'
 PRIOR_V49_NEXT_LOADER=LOADER_ROOT/'stage5_loader_v49_next_episode.exe'
-# v62 and v63 receive the selected game path. Fixed v61 and older loaders keep three arguments.
-_DEFAULT_NAME=PureWindowsPath(CANDIDATE).name.casefold()
-if _DEFAULT_NAME == 'scapi_stage5_v63_selected_path.dll':
-    LOADER,NEXT_LOADER=V63_LOADER,V63_NEXT_LOADER
-elif _DEFAULT_NAME == 'scapi_stage5_v62_selected_path.dll':
-    LOADER,NEXT_LOADER=V62_LOADER,V62_NEXT_LOADER
-else:
-    LOADER,NEXT_LOADER=V61_LOADER,V61_NEXT_LOADER
-_SELECTED_PATH_API=bool(PRIOR_V61_CANDIDATE) or LOADER in (V62_LOADER,V63_LOADER)
-FIXED_CANDIDATES=tuple((candidate,loader) for candidate,loader in (
-    (CANDIDATE,LOADER),(NEXT_CANDIDATE,NEXT_LOADER),
-    (PRIOR_V62_CANDIDATE,V62_LOADER),(PRIOR_V62_NEXT_CANDIDATE,V62_NEXT_LOADER),
-    (PRIOR_V61_CANDIDATE,V61_LOADER),(PRIOR_V61_NEXT_CANDIDATE,V61_NEXT_LOADER),
-    (PRIOR_V60_CANDIDATE,PRIOR_V60_LOADER),(PRIOR_V60_NEXT_CANDIDATE,PRIOR_V60_NEXT_LOADER),
-    (PRIOR_V59_CANDIDATE,PRIOR_V59_LOADER),(PRIOR_V59_NEXT_CANDIDATE,PRIOR_V59_NEXT_LOADER),
-    (PRIOR_V58_CANDIDATE,PRIOR_V58_LOADER),(PRIOR_V58_NEXT_CANDIDATE,PRIOR_V58_NEXT_LOADER),
-    (PRIOR_V57_CANDIDATE,PRIOR_V57_LOADER),(PRIOR_V57_NEXT_CANDIDATE,PRIOR_V57_NEXT_LOADER),
-    (PRIOR_V56_CANDIDATE,PRIOR_V56_LOADER),(PRIOR_V56_NEXT_CANDIDATE,PRIOR_V56_NEXT_LOADER),
-    (PRIOR_V55_CANDIDATE,PRIOR_V55_LOADER),(PRIOR_V55_NEXT_CANDIDATE,PRIOR_V55_NEXT_LOADER),
-    (PRIOR_V54_CANDIDATE,PRIOR_V54_LOADER),(PRIOR_V54_NEXT_CANDIDATE,PRIOR_V54_NEXT_LOADER),
-    (PRIOR_V53_CANDIDATE,PRIOR_V53_LOADER),(PRIOR_V53_NEXT_CANDIDATE,PRIOR_V53_NEXT_LOADER),
-    (PRIOR_V52_CANDIDATE,PRIOR_V52_LOADER),(PRIOR_V52_NEXT_CANDIDATE,PRIOR_V52_NEXT_LOADER),
-    (PRIOR_V51_CANDIDATE,PRIOR_V51_LOADER),(PRIOR_V51_NEXT_CANDIDATE,PRIOR_V51_NEXT_LOADER),
-    (PRIOR_V49_CANDIDATE,PRIOR_V49_LOADER),(PRIOR_V49_NEXT_CANDIDATE,PRIOR_V49_NEXT_LOADER))
-    if candidate)
+# The selected API can itself be an older release. Match both fixed names
+# against the same known pair before constructing any loader arguments.
+_LOADER_PAIRS={
+    65:(V65_LOADER,V65_NEXT_LOADER),
+    64:(V64_LOADER,V64_NEXT_LOADER),
+    63:(V63_LOADER,V63_NEXT_LOADER),
+    62:(V62_LOADER,V62_NEXT_LOADER),
+    61:(V61_LOADER,V61_NEXT_LOADER),
+    60:(PRIOR_V60_LOADER,PRIOR_V60_NEXT_LOADER),
+    59:(PRIOR_V59_LOADER,PRIOR_V59_NEXT_LOADER),
+    58:(PRIOR_V58_LOADER,PRIOR_V58_NEXT_LOADER),
+    57:(PRIOR_V57_LOADER,PRIOR_V57_NEXT_LOADER),
+    56:(PRIOR_V56_LOADER,PRIOR_V56_NEXT_LOADER),
+    55:(PRIOR_V55_LOADER,PRIOR_V55_NEXT_LOADER),
+    54:(PRIOR_V54_LOADER,PRIOR_V54_NEXT_LOADER),
+    53:(PRIOR_V53_LOADER,PRIOR_V53_NEXT_LOADER),
+    52:(PRIOR_V52_LOADER,PRIOR_V52_NEXT_LOADER),
+    51:(PRIOR_V51_LOADER,PRIOR_V51_NEXT_LOADER),
+    49:(PRIOR_V49_LOADER,PRIOR_V49_NEXT_LOADER),
+}
+
+
+def _dll_name(loader):
+    return 'scapi_stage5_'+loader.stem.removeprefix('stage5_loader_')+'.dll'
+
+
+def _fixed_candidates():
+    names=tuple(PureWindowsPath(path).name.casefold() for path in (CANDIDATE,NEXT_CANDIDATE))
+    for pair in _LOADER_PAIRS.values():
+        if names==tuple(map(_dll_name,pair)):
+            yield from zip((CANDIDATE,NEXT_CANDIDATE),pair)
+            break
+    else:
+        raise ValueError('unsupported native candidate pair')
+    for version,(loader,next_loader) in _LOADER_PAIRS.items():
+        for field,expected in (('CANDIDATE',loader),('NEXT_CANDIDATE',next_loader)):
+            candidate=getattr(cleanup,f'PRIOR_V{version}_{field}',None)
+            if candidate:
+                if PureWindowsPath(candidate).name.casefold()!=_dll_name(expected):
+                    raise ValueError('unsupported native candidate for prior loader')
+                yield candidate,expected
+
+
+FIXED_CANDIDATES=tuple(_fixed_candidates())
+LOADER,NEXT_LOADER=FIXED_CANDIDATES[0][1],FIXED_CANDIDATES[1][1]
 
 
 def candidate_spec(candidate=CANDIDATE):
@@ -156,18 +182,28 @@ def _selected_game_path(value):
 
 
 def _loader_supports_selected_path(candidate,loader):
-    """v62/v63 fixed loaders and new-API episode loaders take argv[3]."""
-    if any(key(candidate)==key(path) for path,_ in FIXED_CANDIDATES):
-        return key(loader) in (key(V63_LOADER),key(V63_NEXT_LOADER),key(V62_LOADER),key(V62_NEXT_LOADER))
-    return _SELECTED_PATH_API
+    """Use the approved image's ABI even when a newer API handles an old run."""
+    for version,pair in _LOADER_PAIRS.items():
+        if loader in pair:
+            return version>=62
+    # episode_spec already checked the recipe, including the exact DLL and
+    # loader paths. Compact names are used only by selected-path APIs.
+    name=PureWindowsPath(loader).name.casefold()
+    dll=PureWindowsPath(candidate).name.casefold()
+    if re.fullmatch(r'scapi_[0-9a-f]{32}\.exe',name) and dll==name[:-4]+'.dll':
+        return True
+    for version in _LOADER_PAIRS:
+        if (name.startswith(f'stage5_loader_v{version}_episode_') and name.endswith('.exe')
+                and dll==_dll_name(PureWindowsPath(name))):
+            return version>=62
+    raise ValueError('unsupported native candidate episode loader')
 
 
 def loader_arguments(pid,candidate=CANDIDATE,game=None):
     """Return the exact argv for the selected candidate's loaders.
 
-    Fixed v62/v63 loaders and new-API episode loaders receive the selected game
-    executable as argv[3]. Historical v61..v49 fixed loaders keep the original
-    three-argument ABI.
+    Fixed and episode loaders from v62 through v65 receive the selected game
+    executable as argv[3]. Older loaders keep the three-argument ABI.
     """
     if type(pid) is not int or not 0<pid<2**32:raise ValueError('positive Win32 PID required')
     candidate,loader=candidate_spec(candidate)
@@ -212,7 +248,7 @@ def candidate_layout(candidate=CANDIDATE):
     if C.sizeof(State)!=676 or struct.unpack('<3I',image.read(image.base+rva,12))!=(0x33504353,27,676):
         raise ValueError('current candidate is not protocol27/State676')
     # Match native loader's exact UTF-16 allowlist; no loading/execution here.
-    # The candidate argument is argv[2] for both the v62/v63 four-argument and
+    # The candidate argument is argv[2] for both the v62 through v65 four-argument and
     # historical three-argument loaders, so this check needs no game selection.
     if (str(PureWindowsPath(candidate))+'\0').encode('utf-16le') not in loader.read_bytes():
         raise ValueError('candidate loader allowlist not confirmed')

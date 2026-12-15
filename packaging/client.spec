@@ -28,5 +28,5 @@ gui = EXE(pyz, a.scripts, [], exclude_binaries=True, name=name,
 executables = [gui]
 if desktop:
     executables.append(EXE(pyz, a.scripts, [], exclude_binaries=True,
-                          name="SAPI Voice Worker", console=True, strip=False, upx=False))
+                          name="SCAPI Voice Worker", console=True, strip=False, upx=False))
 coll = COLLECT(*executables, a.binaries, a.datas, strip=False, upx=False, name=name)

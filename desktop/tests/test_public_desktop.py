@@ -79,6 +79,10 @@ class PublicDesktopTests(unittest.TestCase):
         self.backend.running = False
         self.window.close()
 
+    def test_beta_window_and_heading_match(self):
+        self.assertEqual(self.window.windowTitle(), "SCAPI Beta")
+        self.assertEqual(self.window.application_name.text(), self.window.windowTitle())
+
     def test_provider_retry_remote_concurrency_clock_language_and_cleanup(self):
         window = self.window
         self.backend.running = True

@@ -266,11 +266,11 @@ class MainWindow(QMainWindow):
         except (VoiceError, OSError) as error:
             self.voice_config = DesktopConfig()
             self._voice_config_error = str(error)
-        self.setWindowTitle("SCAPI Alpha")
+        self.setWindowTitle("SCAPI Beta")
         self.resize(1050, 800)
         root = QWidget()
         layout = QVBoxLayout(root)
-        self.application_name = QLabel("SCAPI Alpha")
+        self.application_name = QLabel("SCAPI Beta")
         self.application_name.setStyleSheet("font-size: 17px; font-weight: 600;")
         title = QHBoxLayout()
         title.addWidget(self.application_name)

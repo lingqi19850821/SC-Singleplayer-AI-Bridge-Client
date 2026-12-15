@@ -79,7 +79,7 @@ def inspect_archive(archive, role, *, rag=False, test_build=False):
             required.update("_internal/runtime/rag/" + name for name in RAG_REQUIRED)
             required.update("_internal/host/" + name for name in RAG_WORKERS)
     else:
-        required.update({"SAPI Voice Worker.exe", "_internal/shared/remote_frontend.mjs"})
+        required.update({"SCAPI Voice Worker.exe", "_internal/shared/remote_frontend.mjs"})
     names = check_members(archive)
     require(len({item.parts[0] for item in names}) == 1, "Archive must have one product folder")
     root = names[0].parts[0]

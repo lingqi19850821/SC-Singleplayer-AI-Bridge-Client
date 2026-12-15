@@ -220,9 +220,9 @@ PAIRING_TEXT = {
         "Export Host identity file",
         "匯出遊戲電腦身分檔案",
     ),
-    "SAPI-游戏电脑身份.pem": (
-        "SAPI-Host.pem",
-        "SAPI-遊戲電腦身分.pem",
+    "SCAPI-游戏电脑身份.pem": (
+        "SCAPI-Host.pem",
+        "SCAPI-遊戲電腦身分.pem",
     ),
     "身份文件 (*.pem)": (
         "Identity files (*.pem)",
@@ -491,7 +491,7 @@ class HostPairingDialog(QDialog):
 
     def export_identity(self):
         path, _ = QFileDialog.getSaveFileName(
-            self, self._text("导出游戏电脑身份文件"), self._text("SAPI-游戏电脑身份.pem"), self._text("身份文件 (*.pem)")
+            self, self._text("导出游戏电脑身份文件"), self._text("SCAPI-游戏电脑身份.pem"), self._text("身份文件 (*.pem)")
         )
         if path:
             self.perform("export_public", path=str(Path(path).resolve()))

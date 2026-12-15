@@ -193,7 +193,7 @@ class HostWindow(QMainWindow):
 
     def _render_language(self):
         # Only redraw text. Switching language must never trigger a probe or a new connection.
-        self.setWindowTitle(self._text('SCAPI 游戏电脑宿主'))
+        self.setWindowTitle(self._text('SCAPI 游戏电脑宿主') + ' Beta')
         self.language_label.setText(self._text('界面语言'))
         self.api_label.setText(self._text('公开 API 根文件夹'))
         self.game_pick.setText(self._text('选择文件…'))

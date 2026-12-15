@@ -85,9 +85,9 @@ def build_transcription_command(config: DesktopConfig, audio: Path, output_prefi
     if getattr(sys, "frozen", False):
         # A frozen sys.executable is the GUI bootloader, not a Python interpreter.
         # The console worker shares bundled libraries and retains JSON stdio.
-        worker_exe = Path(sys.executable).with_name("SAPI Voice Worker.exe")
+        worker_exe = Path(sys.executable).with_name("SCAPI Voice Worker.exe")
         if not worker_exe.is_file():
-            raise VoiceError("The bundled speech worker is missing. Extract the complete SAPI Alpha folder again.")
+            raise VoiceError("The bundled speech worker is missing. Extract the complete SCAPI Beta folder again.")
         mode = "cpp" if config.desktop_implementation == "whisper_cpp_native" else "desktop"
         return str(worker_exe), ["--voice-worker", mode], json.dumps(request, ensure_ascii=False).encode("utf-8")
     worker = Path(__file__).with_name(worker_name)
