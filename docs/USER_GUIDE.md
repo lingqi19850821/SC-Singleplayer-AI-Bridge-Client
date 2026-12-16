@@ -44,11 +44,13 @@ On each PC, open Windows **Settings → Network & internet**, select the active 
 
 ### 3. Sign in and create the team
 
-![Desktop illustration showing account and role controls, chat, information tabs and diagnostics](assets/desktop-en.png)
+![Desktop with Max context enabled for Tactics and Operator](assets/desktop-en.png)
+
+For the recommended setup, Interaction uses `gpt-6.1-terra` at `high` with **Max context** off. Tactics and Operator both use `gpt-6.3-astra` with **Max context** on. Choose `xhigh` for Tactics and `medium` for Operator. The arrow shows the default and maximum window sizes.
 
 1. Check the connection and account lines at the top. **Connect to game host** starts initialization if needed. If already signed in, skip login. Otherwise click **Sign in to ChatGPT**, then **Open device authorization page**. Enter the displayed one-time code in your browser, authorize your own account and wait for **Signed in to ChatGPT**. Keep the code private.
 2. Leave **Isolated knowledge for custom maps and mods** off for the official campaign. For a custom map or mod, enable it before creating roles. This keeps the standard library and global notes separate. Mod compatibility varies.
-3. Click **Refresh model list**. Select a model and reasoning effort for **each** row. Open the selected StarCraft on the game PC and leave it at the main menu so Interaction can check the first screen. Click **Create the three roles** and check all three statuses. To change locked choices, use a new session.
+3. Click **Refresh model list**. Select a model and reasoning effort for **each** row. For a supported model, you can turn on **Max context** separately for each role before creating it. The option starts off. Longer conversations can increase usage and response time. **Pending** shows an estimate until the first report arrives. Check **Effective input window** for the reported value. Open the selected StarCraft on the game PC and leave it at the main menu so Interaction can check the first screen. Click **Create the three roles** and check all three statuses. To change locked choices, use a new session.
 4. Check **Interaction Computer Use**. If a request appears in **Desktop on the controller PC**, check which app it would control on the game PC and what access it needs. Allow access for this session or decline. Keep unrelated windows away from the game. The status line above the tabs reports game and control changes. The diagnostics pane below them shows technical details and errors.
 
 | Role | What to expect |
@@ -99,7 +101,7 @@ Open **Save management → Refresh saves** to inspect the list and select a cont
 
 ### 7. Inspect learning and review
 
-- **Communication log** shows messages between roles. Refresh and page through 32 at a time. The log resets for a new mission.
+- **Communication log** shows messages between roles. Newest messages appear first. The first page updates automatically while you stay at the top with no text selected. If you are reading older entries, a notice lets you refresh to return to the latest messages. Each page holds up to 32 entries. A long message can continue on the next page. The log resets for a new mission.
 - **Learning** shows learned game objects. Click **Refresh learned objects** and select an item for details. A stable single selection for two continuous seconds lets the AI learn available facts about a unit or building.
 - **Role experience** lets you select a role and **All notes**, **Global** or **Current mission**. Refresh and page through its notes. Each role searches its own notebook. Host runs multilingual semantic retrieval locally and can fall back to keywords. To recall a story passage, ask Interaction for the speaker and mission. This retrieval does not make the AI session offline.
 - **Mission review** starts after confirmed victory or defeat. Each role reviews its own experience. After victory, wait for all three roles and their writes to finish. There is no fixed review deadline. When invited, click **Next mission** or ask again in chat. Early requests are not replayed. After defeat, Tactics can choose a save or a fresh attempt while Interaction handles the menus. **Stop now** remains available.
@@ -163,11 +165,13 @@ Open **Save management → Refresh saves** to inspect the list and select a cont
 
 ### 3. 登录并创建三个角色
 
-![Desktop 界面演示，包含账号、角色、交流、资料页和程序诊断](assets/desktop-zh-Hans.png)
+![Desktop 角色配置，战术和操作都勾选最大上下文窗口](assets/desktop-zh-Hans.png)
+
+建议交流组选 `gpt-6.1-terra` 和 `high`，保持**最大上下文窗口**关闭。战术和操作两组都选 `gpt-6.3-astra`，都勾选**最大上下文窗口**。战术组选 `xhigh`，操作组选 `medium`。箭头左侧是默认窗口大小，右侧是可选的最大值。
 
 1. 查看顶部连接和账号状态。需要手动初始化时点**连接笔记本**。若已登录可跳过登录步骤。否则点 **ChatGPT 登录**，再点**打开设备授权网页**。在自己的浏览器输入界面显示的一次性码，完成本人授权，等到显示 **ChatGPT 已登录**。不要把一次性码发给别人。
 2. 玩官方战役时保持**独立知识库 Scope**未勾选。玩自制或修改地图时，在创建角色前勾选，隔离官方标准库和全局经验。MOD 兼容性因地图而异。
-3. 点**刷新可用模型**，给三行角色分别选择模型和推理强度。在游戏电脑打开刚才选择的《星际争霸》程序，停在主菜单，方便交流组首次查看画面。点击**按所选配置创建三个角色**，查看三行状态。配置锁定后，需在新会话里更换。
+3. 点**刷新可用模型**，给三行角色分别选择模型和推理强度。模型支持扩展时，可在创建角色前为每个角色单独勾选**最大上下文窗口**。默认关闭，长对话可能增加用量和响应时间。显示**待确认**时，窗口大小是预估值。收到首份回报后，可查看该角色的**有效输入窗口**。在游戏电脑打开刚才选择的《星际争霸》程序，停在主菜单，方便交流组首次查看画面。点击**按所选配置创建三个角色**，查看三行状态。配置锁定后，需在新会话里更换。
 4. 查看**交流 Computer Use** 状态。如果**操作电脑上的 Desktop** 弹出授权请求，请核对游戏电脑上要访问的程序和所需权限。你可以允许本次会话访问，也可以拒绝。请避免无关窗口遮挡游戏。标签页上方的状态栏会提示游戏和控制权变化，下方的程序诊断显示技术细节和错误。
 
 | 角色 | 分工 |
@@ -218,7 +222,7 @@ Open **Save management → Refresh saves** to inspect the list and select a cont
 
 ### 7. 查看学习资料和复盘进度
 
-- **交流记录**显示角色之间的消息。刷新后可前后翻页，每页 32 条，开始新关时重置。
+- **交流记录**显示角色之间的消息。最新消息在上方。停留在首页顶部且未选中文字时会自动更新。浏览旧消息时会提示有更新，点刷新即可回到最新消息。每页最多 32 条，超长消息可以翻页接着看。开始新关时重置。
 - **学习资料**显示已学习的游戏对象。点**刷新已学习对象**，再选中一项查看详情。持续单选一个单位或建筑并保持面板稳定两秒，AI 就能学习可获取的资料。
 - **角色经验**先选角色，再选**全部笔记**、**全局通用**或**本关临时**，刷新后翻页查看。各角色只检索自己的笔记。Host 在本地做多语种语义检索，模型未就绪时可用关键词查询。想回顾某段剧情，可以告诉交流组关卡和说话人，请它查找原文。AI 会话本身仍需联网。
 - **终局复盘**在确认胜利或失败后开始。三个角色各自回顾经验。胜利后等三组完成复盘和经验写入，复盘没有固定总时限。收到提示后点**进入下一关**，也可以重新在交流页发令。提前提出的请求不会自动重放。失败后战术组可以决定读档或从头打，由交流组操作菜单。期间仍可点**立即停止**。
@@ -282,11 +286,13 @@ Open **Save management → Refresh saves** to inspect the list and select a cont
 
 ### 3. 登入並建立三個角色
 
-![Desktop 介面示意圖，包含帳號、角色、交流、資料頁和程式診斷](assets/desktop-zh-Hant.png)
+![Desktop 角色設定，戰術和操作都勾選最大上下文視窗](assets/desktop-zh-Hant.png)
+
+建議交流組選擇 `gpt-6.1-terra` 和 `high`，保持**最大上下文視窗**關閉。戰術和操作兩組都選擇 `gpt-6.3-astra`，都勾選**最大上下文視窗**。戰術組選 `xhigh`，操作組選 `medium`。箭頭左側是預設視窗大小，右側是可選的最大值。
 
 1. 查看頂部連線和帳號狀態。需要手動初始化時按**連接遊戲電腦**。若已登入可跳過登入步驟。否則按 **ChatGPT 登錄**，再按**打開設備授權網頁**。在自己的瀏覽器輸入介面顯示的一次性碼，完成本人授權，等到顯示 **ChatGPT 已登錄**。不要把一次性碼發給別人。
 2. 玩官方戰役時保持**獨立知識庫 Scope**未勾選。玩自製或修改地圖時，在建立角色前勾選，隔離官方標準庫和全局經驗。MOD 相容性因地圖而異。
-3. 按**刷新可用模型**，給三行角色分別選擇模型和推理強度。在遊戲電腦打開剛才選擇的《星海爭霸》程式，停在主選單，讓交流組第一次查看畫面時能看到遊戲。點選**按所選配置創建三個角色**，查看三行狀態。設定鎖定後，需在新工作階段中更換。
+3. 按**刷新可用模型**，給三行角色分別選擇模型和推理強度。模型支援擴展時，可在建立角色前為各角色單獨勾選**最大上下文視窗**。預設關閉，長對話可能增加用量和回應時間。顯示**待確認**時，視窗大小是預估值。收到首次回報後，可查看該角色的**有效輸入視窗**。在遊戲電腦打開剛才選擇的《星海爭霸》程式，停在主選單，讓交流組第一次查看畫面時能看到遊戲。點選**按所選配置創建三個角色**，查看三行狀態。設定鎖定後，需在新工作階段中更換。
 4. 查看**交流 Computer Use** 狀態。如果**操作電腦上的 Desktop** 出現授權要求，請確認遊戲電腦上要存取的程式和所需權限。你可以允許本次工作階段存取，也可以拒絕。請避免無關視窗遮擋遊戲。分頁上方的狀態列會提示遊戲和控制權變化，下方的程式診斷顯示技術細節和錯誤。
 
 | 角色 | 分工 |
@@ -337,7 +343,7 @@ Open **Save management → Refresh saves** to inspect the list and select a cont
 
 ### 7. 查看學習資料和復盤進度
 
-- **交流記錄**顯示角色之間的訊息。重新整理後可前後翻頁，每頁 32 條，開始新關時重設。
+- **交流記錄**顯示角色之間的訊息。最新訊息在上方。停留在首頁頂端且未選取文字時會自動更新。瀏覽舊訊息時會提示有更新，按重新整理即可回到最新訊息。每頁最多 32 條，超長訊息可翻頁繼續閱讀。開始新關時重設。
 - **學習資料**顯示已學習的遊戲對象。按**刷新已學習對象**，再選中一項查看詳情。持續單選一個單位或建築並保持面板穩定兩秒，AI 就能學習可獲取的資料。
 - **角色經驗**先選角色，再選**全部筆記**、**全局通用**或**本關臨時**，重新整理後翻頁查看。各角色只檢索自己的筆記。Host 在本機進行多語言語義檢索，模型未就緒時可用關鍵字查詢。想回顧某段劇情，可以告訴交流組關卡和說話人，請它查找原文。AI 工作階段本身仍需連網。
 - **終局復盤**在確認勝利或失敗後開始。三個角色各自回顧經驗。勝利後等三組完成復盤和經驗寫入，復盤沒有固定總時限。收到提示後按**進入下一關**，也可以重新在交流分頁發令。提前提出的請求不會自動重放。失敗後戰術組可以決定讀檔或從頭打，由交流組操作選單。期間仍可按**立即停止**。

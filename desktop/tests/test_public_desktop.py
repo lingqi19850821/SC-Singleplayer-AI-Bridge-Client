@@ -83,6 +83,112 @@ class PublicDesktopTests(unittest.TestCase):
         self.assertEqual(self.window.windowTitle(), "SCAPI Beta")
         self.assertEqual(self.window.application_name.text(), self.window.windowTitle())
 
+    def select_context_models(self):
+        window = self.window
+        window.show()
+        window.initialize_button.click()
+        self.backend.resolve("initialize", {"logged_in": True})
+        rows = [{"model": name, "supportedReasoningEfforts": ["high"],
+                 "contextWindowRange": {"base": base, "max": maximum}}
+                for name, base, maximum in [("alpha", 272000, 872000), ("beta", 500000, 872000),
+                                            ("fixed", 500000, 500000), ("invalid", True, 900000)]]
+        rows.append({"model": "old-host", "supportedReasoningEfforts": ["high"]})
+        window.models_button.click()
+        self.backend.resolve("models", {"data": rows})
+        for role, (combo, effort, _) in window.role_widgets.items():
+            self.assertFalse(window.context_boxes[role].isEnabled())
+            combo.setCurrentIndex(1)
+            effort.setCurrentIndex(1)
+        self.qt.processEvents()
+        return rows
+
+    def test_context_choices_are_independent_and_follow_model_changes_and_refresh(self):
+        rows = self.select_context_models()
+        window = self.window
+        for role, box in window.context_boxes.items():
+            self.assertTrue(box.isEnabled())
+            self.assertFalse(box.isChecked())
+            self.assertIn("272K → 872K", box.text())
+            QTest.mouseClick(box, Qt.MouseButton.LeftButton)
+            self.assertTrue(box.isChecked())
+            self.assertEqual([key for key, entry in window.selections().items() if entry.get("use_max_context")], [role])
+            QTest.mouseClick(box, Qt.MouseButton.LeftButton)
+        box = window.context_boxes["operator"]
+        model = window.role_widgets["operator"][0]
+        box.click()
+        window.models_button.click()
+        self.backend.resolve("models", {"data": rows})
+        self.assertTrue(box.isChecked())
+        model.setCurrentIndex(2)
+        self.assertFalse(box.isChecked())
+        self.assertIn("500K → 872K", box.text())
+        box.click()
+        for index in [3, 4, 5]:
+            model.setCurrentIndex(index)
+            self.assertFalse(box.isEnabled())
+            self.assertFalse(box.isChecked())
+            self.assertEqual(set(window.selections()["operator"]), {"model", "effort"})
+        self.assertTrue(window.create_button.isEnabled())
+        model.setCurrentIndex(1)
+        box.click()
+        rows[0]["contextWindowRange"]["max"] = 999999
+        window.models_button.click()
+        self.backend.resolve("models", {"data": rows})
+        self.assertFalse(box.isChecked())
+        self.assertIn("999,999", box.text())
+
+    def test_context_creation_and_live_receipts_survive_language_switch_without_affecting_chat(self):
+        self.select_context_models()
+        window = self.window
+        tactics, operator = window.context_boxes["tactics"], window.context_boxes["operator"]
+        tactics.click()
+        operator.click()
+        QTest.mouseClick(window.create_button, Qt.MouseButton.LeftButton)
+        selections = self.backend.requests[-1][1]["selections"]
+        self.assertEqual(selections["interaction"], {"model": "alpha", "effort": "high"})
+        self.assertEqual(selections["operator"], {**selections["interaction"], "use_max_context": True})
+        self.assertEqual(selections["tactics"], selections["operator"])
+        self.assertTrue(all(not b.isEnabled() for b in window.context_boxes.values()))
+        def report(role, status, actual=None):
+            self.backend.event.emit({"event": "role_context", "role": role, "thread_id": role,
+                                     "context": {"requested": 872000, "status": status, "actual": actual}})
+        report("operator", "confirmed", 828400)
+        self.backend.resolve("start_roles", {"roles": {}})
+        self.assertIn("Confirmed", operator.text())
+        self.assertIn("828,400", operator.toolTip())
+        self.assertIn("Pending", tactics.text())
+        report("tactics", "mismatch", 258400)
+        self.assertIn("Mismatch", tactics.text())
+        self.assertIn("258,400", tactics.text())
+        self.assertEqual(window.chat.toPlainText(), "")
+        for lang, expected in [("zh-Hant", "已確認"), ("zh-Hans", "已确认")]:
+            window.preferences = replace(window.preferences, language=lang)
+            window.apply_preferences()
+            self.assertIn(expected, operator.text())
+            self.assertEqual(window.selections(), selections)
+            self.assertFalse(operator.isEnabled())
+        report("operator", "pending")
+        self.assertIn("待确认", operator.text())
+        window.stop_button.click()
+        report("operator", "confirmed", 828400)
+        self.assertIn("待确认", operator.text())
+        window._reset_session_state()
+        self.assertTrue(all(not b.isChecked() and not b.isEnabled() for b in window.context_boxes.values()))
+        self.assertEqual(window.context_receipts, {})
+
+    def test_context_lock_and_failed_request_preserve_editable_legacy_choices(self):
+        self.select_context_models()
+        window = self.window
+        box = window.context_boxes["interaction"]
+        box.click()
+        window.create_button.click()
+        self.backend.requests[-1][2]({"ok": False})
+        self.assertTrue(box.isEnabled() and box.isChecked())
+        window.on_event({"event": "status", "model_lock": {"phase": "playing", "locked": True}})
+        self.assertFalse(box.isEnabled())
+        self.assertFalse(window.create_button.isEnabled())
+        self.assertTrue(box.isChecked())
+
     def test_provider_retry_remote_concurrency_clock_language_and_cleanup(self):
         window = self.window
         self.backend.running = True

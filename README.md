@@ -64,15 +64,15 @@ Desktop  ←── paired LAN ──→  Host  ←──→  Codex (three agents
 
 Click **Refresh model list** in Desktop. Choose a model and reasoning effort for each role. These examples come from the developer’s own games. Use the options available to your account. Creating the team locks your choices for this session.
 
-| Role | Model | Effort | Why this choice |
-| --- | --- | --- | --- |
-| Interaction | `gpt-6.1-terra` | `high` | Reads the screen, handles menus and briefings, and talks to you. |
-| Tactics | `gpt-6.3-astra` | `xhigh` | Weighs trade-offs, plans from situation reports and revises the plan. |
-| Operator | `gpt-6.2-sol` | `medium` | Repeatedly checks selections and issues orders. A moderate effort balances deliberation with response time. |
+| Role | Model | Effort | Max context | Why this choice |
+| --- | --- | --- | --- | --- |
+| Interaction | `gpt-6.1-terra` | `high` | Off | Reads the screen, handles menus and briefings, and talks to you. |
+| Tactics | `gpt-6.3-astra` | `xhigh` | On | Weighs trade-offs, plans from situation reports and revises the plan. |
+| Operator | `gpt-6.3-astra` | `medium` | On | Repeatedly checks selections and issues orders. A moderate effort balances deliberation with response time. |
 
-![Desktop showing the controls for the three roles](docs/assets/desktop-en.png)
+![Desktop with Max context enabled for Tactics and Operator](docs/assets/desktop-en.png)
 
-*Offline Desktop example with simulated connection and sign-in. All three models are selected. The roles have yet to start.*
+*Offline example with simulated connection and sign-in. Max context defaults to off. Here it is enabled for Tactics and Operator (272K → 872K). The roles have yet to start.*
 
 #### Start the Terran tutorial
 
@@ -86,7 +86,7 @@ To pause, ask Interaction to open the game menu. Wait for the menu to appear and
 
 ### Limits, cost and data
 
-- **Compatibility.** Mod support is unverified. Build the native bridge and loaders from the same `v65` API revision you use with Host. Older `v64` builds can lack newer observations.
+- **Compatibility.** Mod support is unverified. Build the native bridge and loaders from the same `v66` API revision you use with Host. Older `v65` builds can lack newer observations.
 - Three concurrent sessions share account limits. Long games can trigger context compaction or rate-limit waits. Host can pause play to protect the Operator during compaction. There is no reliable fixed cost per mission.
 - The game PC sends role inputs, including relevant text and screen content, to the model service. Local history can contain chats, logs and screen captures. By default, the public version of Host starts cleanup at **1,024 MiB** of eligible history. Review **Settings… → History…** on Desktop. Saves, recovery data, knowledge and experience are protected from that cleanup.
 - [Local experience search](packaging/RAG_MODELS.md) uses a CPU model on Host. If it is unavailable, keyword search remains available. Voice input is optional. [Whisper Desktop](https://github.com/AtomicError/whisper-desktop/releases/tag/v3.0.1) and its [multilingual model](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-large-v3.bin) transcribe locally on the controller. Review the draft before sending it to Interaction.
@@ -169,15 +169,15 @@ Desktop  ←── 局域网配对 ──→  Host  ←──→  Codex（三个
 
 在 Desktop 点「刷新可用模型」，为每个角色选择模型和推理强度。下表是开发者实际游玩时用过的搭配，可供参考。请以你的账号当前可选的配置为准。创建角色后，本次会话的配置就会锁定。
 
-| 角色 | 模型 | 推理强度 | 选择理由 |
-| --- | --- | --- | --- |
-| 交流 / 剧情 | `gpt-6.1-terra` | `high` | 需要看懂画面、处理菜单和简报，并与玩家对话。 |
-| 战术 | `gpt-6.3-astra` | `xhigh` | 需要根据战况摘要权衡取舍、制定计划并随局势调整。 |
-| 操作 | `gpt-6.2-sol` | `medium` | 反复核对选区并下达命令，中等推理强度兼顾判断和响应速度。 |
+| 角色 | 模型 | 推理强度 | 最大上下文窗口 | 选择理由 |
+| --- | --- | --- | --- | --- |
+| 交流 / 剧情 | `gpt-6.1-terra` | `high` | 关闭 | 需要看懂画面、处理菜单和简报，并与玩家对话。 |
+| 战术 | `gpt-6.3-astra` | `xhigh` | 开启 | 需要根据战况摘要权衡取舍、制定计划并随局势调整。 |
+| 操作 | `gpt-6.3-astra` | `medium` | 开启 | 反复核对选区并下达命令，中等推理强度兼顾判断和响应速度。 |
 
-![Desktop 三角色配置界面](docs/assets/desktop-zh-Hans.png)
+![Desktop 角色配置，战术和操作都勾选最大上下文窗口](docs/assets/desktop-zh-Hans.png)
 
-*Desktop 离线示例。连接和登录状态为模拟数据，已选好三个模型，尚未创建角色。*
+*Desktop 离线示例，连接和登录状态为模拟数据。最大上下文窗口默认关闭。图中战术和操作两组都已勾选（272K → 872K），尚未创建角色。*
 
 #### 试一局人族教学关
 
@@ -189,7 +189,7 @@ Desktop  ←── 局域网配对 ──→  Host  ←──→  Codex（三个
 
 ### 已知限制、消耗与数据
 
-- **版本兼容。** MOD 兼容性未经验证。请用 Host 所选的 `v65` API 源码编译配套的原生桥和加载器。较早的 `v64` 构建可能缺少新观察能力。
+- **版本兼容。** MOD 兼容性未经验证。请用 Host 所选的 `v66` API 源码编译配套的原生桥和加载器。较早的 `v65` 构建可能缺少新观察能力。
 - 三个角色并行使用账号额度。长局可能遇到上下文压缩或限流等待。操作角色压缩上下文期间，Host 可能暂停游戏。每关没有可靠的固定费用估计。
 - 游戏电脑会将角色需要的文字、画面等输入发送给模型服务。本地历史可能包含对话、日志和画面截图。公开版 Host 默认在可清理历史达到 **1,024 MiB** 时启动清理。可在 Desktop 的「设置… → 历史记录…」查看。存档、恢复数据、知识和经验不在清理范围内。
 - [本地经验检索](packaging/RAG_MODELS.md)在 Host 上使用 CPU 模型，模型不可用时仍可用关键词查询。语音输入可选。[Whisper Desktop](https://github.com/AtomicError/whisper-desktop/releases/tag/v3.0.1) 和[多语种模型](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-large-v3.bin)在操作电脑上本地转写。核对草稿后再发给交流角色。
@@ -272,15 +272,15 @@ Desktop  ←─ 區域網路配對 ─→  Host  ←──→  Codex（三個角
 
 在 Desktop 按「刷新可用模型」，為每個角色選擇模型和推理強度。下表是開發者實際遊玩時用過的搭配，可供參考。請以你的帳號目前可用的選項為準。建立角色後，這次工作階段的設定就會鎖定。
 
-| 角色 | 模型 | 推理強度 | 選擇理由 |
-| --- | --- | --- | --- |
-| 交流 / 劇情 | `gpt-6.1-terra` | `high` | 需要看懂畫面、處理選單和簡報，並與玩家對話。 |
-| 戰術 | `gpt-6.3-astra` | `xhigh` | 需要根據戰況摘要權衡取捨、制定計畫並隨局勢調整。 |
-| 操作 | `gpt-6.2-sol` | `medium` | 反覆核對選取的單位並下達命令，中等推理強度兼顧判斷和反應速度。 |
+| 角色 | 模型 | 推理強度 | 最大上下文視窗 | 選擇理由 |
+| --- | --- | --- | --- | --- |
+| 交流 / 劇情 | `gpt-6.1-terra` | `high` | 關閉 | 需要看懂畫面、處理選單和簡報，並與玩家對話。 |
+| 戰術 | `gpt-6.3-astra` | `xhigh` | 開啟 | 需要根據戰況摘要權衡取捨、制定計畫並隨局勢調整。 |
+| 操作 | `gpt-6.3-astra` | `medium` | 開啟 | 反覆核對選取的單位並下達命令，中等推理強度兼顧判斷和反應速度。 |
 
-![Desktop 三個角色的設定畫面](docs/assets/desktop-zh-Hant.png)
+![Desktop 角色設定，戰術和操作都勾選最大上下文視窗](docs/assets/desktop-zh-Hant.png)
 
-*Desktop 離線範例。連線和登入狀態為模擬資料，已選好三個模型，尚未建立角色。*
+*Desktop 離線範例，連線和登入狀態為模擬資料。最大上下文視窗預設關閉。圖中戰術和操作兩組都已勾選（272K → 872K），尚未建立角色。*
 
 #### 試玩人族教學關
 
@@ -292,7 +292,7 @@ Desktop  ←─ 區域網路配對 ─→  Host  ←──→  Codex（三個角
 
 ### 已知限制、用量與資料
 
-- **版本相容性。** MOD 相容性未經驗證。請用 Host 所選的 `v65` API 原始碼編譯配套的原生橋接程式和載入器。較早的 `v64` 版本可能缺少新的觀察能力。
+- **版本相容性。** MOD 相容性未經驗證。請用 Host 所選的 `v66` API 原始碼編譯配套的原生橋接程式和載入器。較早的 `v65` 版本可能缺少新的觀察能力。
 - 三個角色同時使用帳號額度。長時間遊玩可能遇到上下文壓縮或流量限制。操作角色壓縮上下文期間，Host 可能會暫停遊戲。每關沒有可靠的固定費用估計。
 - 遊戲電腦會將角色需要的文字、畫面等輸入傳送給模型服務。本機歷史記錄可能包含對話、日誌和螢幕擷取畫面。公開版 Host 預設在可清理的歷史記錄達到 **1,024 MiB** 時開始清理。可在 Desktop 的「設定… → 歷史記錄…」查看。存檔、復原資料、知識和經驗不在清理範圍內。
 - [本機經驗搜尋](packaging/RAG_MODELS.md)在 Host 上使用 CPU 模型，模型無法使用時仍可用關鍵字查詢。語音輸入為選用功能。[Whisper Desktop](https://github.com/AtomicError/whisper-desktop/releases/tag/v3.0.1) 和[多語言模型](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-large-v3.bin)在操作電腦上進行本機轉錄。核對草稿後再傳給交流角色。

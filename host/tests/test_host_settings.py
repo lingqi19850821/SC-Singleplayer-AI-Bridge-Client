@@ -214,21 +214,21 @@ class HostSettingsTest(unittest.TestCase):
                        return_value=PureWindowsPath("D:/Starcraft/StarCraft.exe")):
                 self.assertTrue(native_game_supported())
 
-    def test_v65_loader_arguments_follow_the_candidate_version(self):
+    def test_v66_loader_arguments_follow_the_candidate_version(self):
         game = r"D:\Games\星际 争霸\StarCraft.exe"
-        with TemporaryDirectory(prefix="scapi-native-v65-") as directory:
+        with TemporaryDirectory(prefix="scapi-native-v66-") as directory:
             root = Path(directory).resolve()
             stage = root / "build" / "stage5"
-            versions = {65: "selected_path", 64: "selected_path", 63: "selected_path", 62: "selected_path",
+            versions = {66: "selected_path", 65: "selected_path", 64: "selected_path", 63: "selected_path", 62: "selected_path",
                         61: "gas_depletion", 60: "offscreen_alerts", 49: "minimap_ping"}
             values = {}
             for version, suffix in versions.items():
-                prefix = "" if version == 65 else f"PRIOR_V{version}_"
+                prefix = "" if version == 66 else f"PRIOR_V{version}_"
                 values[prefix + "CANDIDATE"] = str(stage / f"scapi_stage5_v{version}_{suffix}.dll")
                 values[prefix + "NEXT_CANDIDATE"] = str(stage / f"scapi_stage5_v{version}_next_episode.dll")
             module = _load_native_module(root, values)
-            self.assertEqual(module.LOADER, stage / "stage5_loader_v65_selected_path.exe")
-            self.assertEqual(module.NEXT_LOADER, stage / "stage5_loader_v65_next_episode.exe")
+            self.assertEqual(module.LOADER, stage / "stage5_loader_v66_selected_path.exe")
+            self.assertEqual(module.NEXT_LOADER, stage / "stage5_loader_v66_next_episode.exe")
             token = "a" * 32
             episode = stage / "episodes" / token
             for version, suffix in versions.items():
@@ -252,7 +252,7 @@ class HostSettingsTest(unittest.TestCase):
                              [str(loader), "42", str(path), game])
             with self.assertRaisesRegex(ValueError, "game_executable_invalid"):
                 module.loader_arguments(42, game=r"D:\Other.exe")
-            for dll_version, loader_version in ((66, 66), (65, 64), (64, 61)):
+            for dll_version, loader_version in ((67, 67), (66, 65), (65, 64), (64, 61)):
                 with self.subTest(dll_version=dll_version, loader_version=loader_version):
                     path = episode / f"scapi_stage5_v{dll_version}_episode_{token}.dll"
                     loader = episode / f"stage5_loader_v{loader_version}_episode_{token}.exe"

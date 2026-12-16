@@ -29,8 +29,15 @@ export function isAttackLocationAlert(event){
 // pre-v59 on-screen event. Other default combat data passes through untouched.
 function originalAttackEvent(event,tacticsImmediate=false){
   if(event?.kind!=='own_under_attack')return event;
-  if(tacticsImmediate)return isAttackLocationAlert(event)?event:null;
-  if(event.location_alert!==true||event.offscreen===true)return event;
+  if(isAttackLocationAlert(event)){
+    // Old APIs and saved deliveries may still include an individual victim.
+    // Keep the location even when no type was recorded.
+    if(!own(event,'victim_entity_token'))return event;
+    const {victim_entity_token,...alert}=event;
+    return alert;
+  }
+  if(tacticsImmediate)return null;
+  if(event.location_alert!==true)return event;
   if(event.feedback!=='visible_weapon_impact')return null;
   const {location_alert,camera_target,victim_entity_token,...weaponEvent}=event;
   return weaponEvent;

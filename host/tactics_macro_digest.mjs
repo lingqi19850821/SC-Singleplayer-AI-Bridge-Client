@@ -39,7 +39,7 @@ export function tacticsAttackLocation(event){
   // Only the victim's public alert and its camera jump belong in Tactics.
   const result={kind:event.kind};
   if(event.location_alert===true)result.location_alert=true;
-  for(const key of ['sequence','observed_tick_ms','minimap_pixel','camera_target','victim_entity_token'])
+  for(const key of ['sequence','observed_tick_ms','minimap_pixel','camera_target','victim_type_name','victim_type_token'])
     if(Object.hasOwn(event,key))result[key]=event[key];
   if(event.offscreen===true)result.offscreen=true;
   return result;

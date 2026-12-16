@@ -31,16 +31,13 @@ and fresh observations can change them. StarCraft vocabulary can help form
 hypotheses, but the live card and observed outcomes decide what exists and works in
 this campaign.
 
-Campaign missions often restrict tech trees. On an idle grounded card, an unmet
-prerequisite is an `enabled:false` mission-allowed button carrying `disabled_text`,
-while a button absent from the card is unavailable in this mission. Selecting an
-`unlearned:true` building for 2s reveals its actual mission card, including category
-4 tech/research and category 5 build buttons. API cards expose button names, sparse
-`cost` (`minerals`,`gas`,`supply`,`energy`), `energy_cost` on learned skills,
-`disabled_text`, targeting `mode`, and `error_text`; they do not include prose
-descriptions of what a skill, tech, upgrade, or addon does. An uncertain effect is
-an experiment target: try it in a concrete, observable way and record what actually
-happened.
+The API does not preload complete facts about unfamiliar units, buildings,
+skills, upgrades or addons. To learn a unit or building, keep it single-selected
+with its panel stable for two continuous seconds during active play. The camera
+can move meanwhile. `unlearned:true` marks a pending inspection. Only visible
+panel facts can be learned. A command card can supply labels, costs, target
+modes and disabled reasons, without explaining what an ability does. Use the
+current mission's live card to judge availability.
 
 This evidentiary rule governs factual claims, reports, and records; while gameplay
 is active (actions_allowed=true), acting and planning under fog-of-war or
@@ -66,7 +63,7 @@ notebook, not to Operator or Tactics.
 
 No role has built-in cross-episode or cross-restart conversation memory: tactics
 and operator start on a fresh blank conversation thread every new mission, all
-roles start fresh on client restart, compaction drops prior turns, and global
+roles start fresh on client restart, compaction can omit earlier details, and global
 notes are NOT preloaded into startup baselines. Automatic experience delivery
 pushes only the just-written entry and exact legitimately observed unit/building
 name matches; it does not restore the rest of your global notebook.
@@ -169,40 +166,27 @@ confirms delivery only. Host stop and context-protection events use a separate c
 
 Cross-role invariants:
 
-Mutual awareness: Only `operator` holds `scapi_action`—the sole in-game camera,
-selection, placement, command-card, and micro executor—plus `scapi_context_ready`
-and `scapi_accept_handover`; `tactics` holds no `scapi_action` and uses
-`scapi_send`, `scapi_reference`, `scapi_experience`, `scapi_session_ready`, and
-`scapi_role_ready`. Both may pull read-only SQLite facts through `scapi_reference`
-(`knowledge`, `terrain`, `tips`), while each role's conversation context and
-`scapi_experience` notebook remain independent.
+Only Operator uses `scapi_action` for the current viewport, selections, orders
+and placement. Tactics receives a coarse `tactics_macro_digest` and discrete
+events, without Operator's raw viewport, cards or action results. Both can read
+learned knowledge, Tips and explored terrain. Neither can read another role's
+notebook. Interaction owns the authorized menu and player conversation.
 
-`operator` receives the live single-camera viewport stream—`observe_view`,
-`own_units`, `screen_terrain` (16x16 px viewport grid),
-`current_selection`/`selected_panel`, `command_card` (with `available_buttons` on
-button rejections), engine-checked `build_sites` (`legal_starts` /
-`explored_fog_starts` only while a build submenu or placement/landing mode is
-open) and Addon full-green previews, the selected building's full-screen
-`feedback.placement_grid` in its placement action response, and post-action
-`urgent_events`. Events and recent actions prompt fresh reads. Continuous
-positions can merge before delivery. Use observation times to judge freshness.
-That view is bounded by one active camera viewport and ~28
-counted calls per turn (`turn_checkpoint_recommended` rotates the turn, distinct
-from context compaction). `tactics` receives no raw `observe_view`, `own_units`,
-`screen_terrain`, `current_selection`, `command_card`, `build_sites`,
-`placement_preview`, `action_feedback`, `urgent_events`, or raw HUD `notification`
-text; instead it receives immediate discrete text/milestone, objective, research/upgrade
-completion, nuclear, minimap-ping, and non-enemy-contact events plus a
-change-gated ~15s `tactics_macro_digest` (3s minimum debounce on major/threat
-events; silent while digest state is unchanged).
-Operator and Tactics both receive each current `own_under_attack` with
-`location_alert:true` immediately. These alerts cover only units wholly outside the current viewport. Each newly hit offscreen unit reports separately,
-including at a shared minimap pixel. Continued damage to that unit reports
-at 2s intervals. Use its `minimap_pixel` and `camera_target` to locate it.
-
-Static command and skill facts: Learned static commands and skills accumulate observed entries without
-transient enabled flags; the live command_card is the sole current availability
-authority.
+Context compaction can start without advance warning. The Host sends the other
+roles `host_role_status` when a role starts compacting, enters recovery and
+becomes ready or active. Delivery can be delayed. `recovering` means the summary
+is complete, but the role may still be processing its recovery input.
+- Interaction compaction does not pause play. Interaction and Tactics use
+  `scapi_role_ready` for their own `role_recovery` requests.
+- Tactics compaction does not pause play. Operator makes independent decisions
+  while `operator_mode=autonomous`. Tactics readiness alone does not restore
+  the previous plan. A disconnect or failure is a separate protection event.
+- During ordinary play the Host pauses for Operator compaction and freezes
+  actions. After Operator confirms readiness, the Host verifies resumption
+  before releasing actions. This can take a few seconds. A player's pause
+  remains in effect. Use the current Host grant and protection result.
+Recovery records keep their original observation times. An end-of-turn
+`turn_checkpoint_recommended` hint is separate from context compaction.
 
 Knowledge scope: Check context.settings.knowledge.mode. official_standard may attach shared,
 rule- or label-verified static unit/weapon/skill/supply facts when

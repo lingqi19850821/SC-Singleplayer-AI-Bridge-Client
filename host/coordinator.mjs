@@ -16,6 +16,7 @@ import {ROLES,NEIGHBORS,GAME_ACTIONS,roleTools,rolePrompt,ISOLATED_CONFIG,toolRe
 import {TacticsMacroDigest,TACTICS_IMMEDIATE_SOURCES,TACTICS_RECOVERY_SOURCES,TACTICS_DROPPED_SOURCES,
   TACTICS_IMMEDIATE_DROPPED_EVENT_KINDS,tacticsAttackLocation} from './tactics_macro_digest.mjs';
 import {EventStore} from './event_store.mjs';
+import {withContextWindows,contextStatus} from './context_window.mjs';
 import {ChatGPTLoginSession} from './login_session.mjs';
 import {startCodexLoopbackProxy} from './codex_loopback_proxy.mjs';
 import {apiRoot,gameExecutable,gameStateRoot,sameGamePath} from './game_api.mjs';
@@ -1932,8 +1933,11 @@ export class ThreeRoleClient extends EventEmitter {
   async models(){
     const rows=[];let cursor;
     for(let page=0;page<20;page++){const result=await this.rpc.request('model/list',{includeHidden:false,limit:100,...(cursor?{cursor}:{})});
-      rows.push(...(result.data??[]));if(!result.nextCursor){this.catalog=new Map(rows.filter(row=>!forbiddenModel(row.model??row.id??row.slug??''))
-        .map(row=>[row.model??row.id??row.slug,row]));return {data:[...this.catalog.values()]};}
+      rows.push(...(result.data??[]));if(!result.nextCursor){
+        const visible=rows.filter(row=>!row.hidden&&!forbiddenModel(row.model??row.id??row.slug??''));
+        const models=await withContextWindows(visible,this.runtimeHome);
+        this.catalog=new Map(models.map(row=>[row.model??row.id??row.slug,row]));
+        return {data:[...this.catalog.values()]};}
       if(cursor===result.nextCursor)throw new Error('model catalog cursor repeated');cursor=result.nextCursor;}
     throw new Error('model catalog incomplete');
   }
@@ -1942,7 +1946,12 @@ export class ThreeRoleClient extends EventEmitter {
     const model=this.catalog?.get(value.model);if(!model)throw new Error('refresh models and select a catalog model');
     const efforts=(model.supportedReasoningEfforts??model.supported_reasoning_efforts??[]).map(row=>typeof row==='string'?row:row.reasoningEffort??row.reasoning_effort);
     if(!efforts.includes(value.effort))throw new Error('reasoning effort is not advertised for this model');
-    return {model:value.model,effort:value.effort};
+    if(value.use_max_context!==undefined&&typeof value.use_max_context!=='boolean')
+      throw new Error('invalid maximum context selection');
+    if(value.use_max_context&&!model.contextWindowRange)
+      throw new Error('maximum context unavailable for this model; refresh models');
+    return {model:value.model,effort:value.effort,
+      ...(value.use_max_context?{use_max_context:true,contextWindowRange:model.contextWindowRange}:{})};
   }
   removeCallsForThread(threadId){
     if(!text(threadId))return;
@@ -1978,7 +1987,9 @@ export class ThreeRoleClient extends EventEmitter {
     const started=await this.rpc.request('thread/start',{cwd:this.workspace,runtimeWorkspaceRoots:[],environments:[],
       model:selection.model,config:{...ISOLATED_CONFIG,
         ...(this.loopbackProxy?.baseUrl?{openai_base_url:this.loopbackProxy.baseUrl}:{}),
-        ...(role==='interaction'?this.computerUse?.config:{}),model_reasoning_effort:selection.effort},
+        ...(role==='interaction'?this.computerUse?.config:{}),model_reasoning_effort:selection.effort,
+        // Leave the automatic compaction limit to Codex and the model catalog.
+        ...(selection.use_max_context?{model_context_window:selection.contextWindowRange.max}:{})},
       ephemeral:false,approvalPolicy:role==='interaction'&&this.computerUse?'on-request':'never',sandbox:'read-only',
       baseInstructions:rolePrompt(role)+(role==='interaction'&&this.computerUse?'\n'+this.computerUse.instructions:''),
       developerInstructions:'',dynamicTools:roleTools(role)});
@@ -2086,6 +2097,23 @@ export class ThreeRoleClient extends EventEmitter {
       this.publishPlayerNotice('role_compaction','操作组已恢复，主机已确认游戏继续。');
     }
   }
+  async recordRoleBinding(role,started){
+    const context=contextStatus(this.roles[role]);
+    if(context)this.publish('role_context',{role,thread_id:started.thread.id,context});
+    await this.record('role_bound',{role,thread_id:started.thread.id,instruction_sources:started.instructionSources,
+      model:started.model,effort:started.reasoningEffort,...(context?{context}:{})});
+  }
+  observeContextWindow(role,state,params){
+    const {threadId,turnId,tokenUsage}=params;
+    const actual=tokenUsage?.modelContextWindow;
+    if(!text(turnId)||(state.contextTurnId!==undefined&&turnId!==state.contextTurnId)||
+        !Number.isSafeInteger(actual)||actual<=0||actual===state.effectiveContextWindow)return;
+    state.effectiveContextWindow=actual;
+    const receipt={role,thread_id:threadId,turn_id:turnId,context:contextStatus(state)};
+    this.publish('role_context',receipt);
+    this.record('role_context',receipt).catch(error=>this.publish('diagnostic',{
+      type:'role_context_record_failed',role,error:safeErrorMetadata(error)}));
+  }
   async rotateGameplayThreads(){
     if(this.rotationTask)return this.rotationTask;
     const task=(async()=>{
@@ -2122,10 +2150,8 @@ export class ThreeRoleClient extends EventEmitter {
       this.roles.operator=operator.role;
       this.operatorRpc=operator.facade;
       this.operator=operator.driver;
-      await this.record('role_bound',{role:'tactics',thread_id:startedTactics.thread.id,
-        instruction_sources:startedTactics.instructionSources,model:startedTactics.model,effort:startedTactics.reasoningEffort});
-      await this.record('role_bound',{role:'operator',thread_id:startedOperator.thread.id,
-        instruction_sources:startedOperator.instructionSources,model:startedOperator.model,effort:startedOperator.reasoningEffort});
+      await this.recordRoleBinding('tactics',startedTactics);
+      await this.recordRoleBinding('operator',startedOperator);
       return {tactics_thread_id:startedTactics.thread.id,operator_thread_id:startedOperator.thread.id};
     })();
     this.rotationTask=task;
@@ -2161,8 +2187,7 @@ export class ThreeRoleClient extends EventEmitter {
         this.operator=operator.driver;
         this.roles[role]=operator.role;
       }else{this.roles[role]=new RoleInput(this,role,started.thread.id,{compactModelInput:role==='tactics'});this.roles[role].selection=select;}
-      await this.record('role_bound',{role,thread_id:started.thread.id,instruction_sources:started.instructionSources,
-        model:started.model,effort:started.reasoningEffort});
+      await this.recordRoleBinding(role,started);
     }
       if(this.stopped)throw new Error('client stopped during role binding');
       // Warm real notebooks, never start a model for a brand-new empty profile.
@@ -2180,7 +2205,8 @@ export class ThreeRoleClient extends EventEmitter {
     this.publish('status',{phase:'roles_ready',roles:this.status(),mode:this.mode});return {roles:this.status()};
   }
   status(){return Object.fromEntries(Object.entries(this.roles).map(([role,state])=>[role,{thread_id:state.threadId,phase:state.phase,
-    selection:state.selection,...(role==='interaction'?{computer_use:{available:this.computerUseReady===true,
+    selection:state.selection,...(state.selection?.use_max_context?{context:contextStatus(state)}:{}),
+    ...(role==='interaction'?{computer_use:{available:this.computerUseReady===true,
       host:'agent_host',runtime:this.computerUse?.runtime??null}}:{})}]));}
   async publishGameTarget(){
     if(typeof this.nativeGamePreparation?.gameTarget!=='function')return null;
@@ -2306,13 +2332,27 @@ export class ThreeRoleClient extends EventEmitter {
     // then waits for these already accepted updates before opening the game.
     const task=this.selectionTail.then(async()=>{
       if(this.stopped)throw new Error('client stopped before model update');
-      try{const result=await this.rpc.request('thread/settings/update',{threadId:this.roles[role].threadId,...selection});
+      const state=this.roles[role],prior=state.selection;
+      // settings/update cannot change thread config. Keep the original window
+      // across effort edits and compatible model changes, including rotations.
+      if(prior?.use_max_context){
+        const range=model===prior.model?prior.contextWindowRange:this.catalog.get(model)?.contextWindowRange;
+        if(range?.max!==prior.contextWindowRange.max)
+          throw new Error('changing the context window requires a new session');
+        selection.use_max_context=true;selection.contextWindowRange=range;
+      }
+      try{const result=await this.rpc.request('thread/settings/update',{threadId:state.threadId,model,effort});
         if(!result||typeof result!=='object'||Array.isArray(result)||Object.keys(result).length)
           throw Object.assign(new Error('model update acknowledgement is invalid'),{outcomeUnknown:true});
       }catch(error){if(error.outcomeUnknown===true){this.configurationUncertain=true;
         this.publish('status',{phase:'configuration_unconfirmed',role});}throw error;}
       if(this.stopped)throw new Error('client stopped during model update');
-      this.roles[role].selection=selection;await this.record('ui_selection_changed',{role,...selection});
+      state.selection=selection;
+      if(selection.use_max_context&&model!==prior.model){
+        state.effectiveContextWindow=null;state.contextTurnId=null;
+        this.publish('role_context',{role,thread_id:state.threadId,context:contextStatus(state)});
+      }
+      await this.record('ui_selection_changed',{role,...selection});
       return {role,...selection,model_lock:{...this.modelLock}};
     });
     this.selectionTail=task.catch(()=>{});return task;
@@ -3887,6 +3927,10 @@ export class ThreeRoleClient extends EventEmitter {
     const state=this.roles[role];
     if(message.method==='item/tool/call'){this.handleTool(role,message);return;}
     if(this.stopped)return;
+    if(state?.selection?.use_max_context&&state.threadId===p.threadId){
+      if(message.method==='turn/started')state.contextTurnId=p.turn?.id;
+      if(message.method==='thread/tokenUsage/updated')this.observeContextWindow(role,state,p);
+    }
     if(message.method==='thread/closed'||(message.method==='thread/status/changed'&&p.status?.type==='systemError')){
       this.roleUnavailable(role,new Error(message.method==='thread/closed'?'role thread closed':'role thread system error'));
       return;

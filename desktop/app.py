@@ -12,7 +12,7 @@ from collections import deque
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QProcess, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QCloseEvent, QDesktopServices, QFont, QFontDatabase
+from PySide6.QtGui import QCloseEvent, QDesktopServices, QFont, QFontDatabase, QPalette
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
     QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QSplitter,
@@ -42,6 +42,10 @@ GAMEPLAY_PHASES = frozenset({"playing", "binding", "loading", "handoff_ready", "
 HUMAN_TAKEOVER_PHASE = "human_takeover"
 PHASE_LABELS = {HUMAN_TAKEOVER_PHASE: "人工接管中（局外）"}
 MAX_AUTO_PAGES = 200
+COMMUNICATION_STATES = {
+    "route_queued": "排队中", "route_accepted": "已送达",
+    "route_unresponsive": "回执超时", "route_unresolved": "送达未确认",
+}
 MAX_EXPERIENCE_TEXT_BUDGET_BYTES = 1024 * 1024
 TRANSPORT_CODES = frozenset({"peer_closed", "transport_error", "receive_buffer_limit", "heartbeat_timeout",
     "heartbeat_queue_limit", "local_closed", "send_backpressure_timeout", "frame_size_limit", "message_rate_limit",
@@ -92,6 +96,19 @@ def model_efforts(row):
     values = row.get("supportedReasoningEfforts", row.get("supported_reasoning_efforts", []))
     return [entry.get("reasoningEffort", entry.get("effort")) if isinstance(entry, dict) else entry
             for entry in values]
+
+
+def context_range(row):
+    value = row.get("contextWindowRange")
+    if isinstance(value, dict):
+        base, maximum = value.get("base"), value.get("max")
+        if type(base) is int and type(maximum) is int and 0 < base < maximum <= 2**53 - 1:
+            return base, maximum
+    return None
+
+
+def window_size(tokens):
+    return f"{tokens // 1000}K" if tokens % 1000 == 0 else f"{tokens:,}"
 
 
 def _page_next_cursor(result):
@@ -238,6 +255,10 @@ class MainWindow(QMainWindow):
         self.communication_page_index = -1
         self.communication_generation = 0
         self.communication_loading = False
+        self.communication_live = False
+        self.communication_id = None
+        self.communication_version = self.communication_pending = 0
+        self.communication_legacy_updates = {}
         self.logged_in = False
         self._auth_phase = "signed_out"
         self._auth_generation = 0
@@ -316,6 +337,9 @@ class MainWindow(QMainWindow):
         self.device_browser_button.setVisible(False)
         form = QFormLayout()
         self.role_widgets = {}
+        self.context_boxes = {}
+        self.context_ranges = {}
+        self.context_receipts = {}
         for role, label in ROLES.items():
             row = QHBoxLayout()
             model, effort = ChoiceBox(), ChoiceBox()
@@ -324,6 +348,14 @@ class MainWindow(QMainWindow):
             effort.add_ui_item("请选择推理强度")
             row.addWidget(model)
             row.addWidget(effort)
+            box = QCheckBox()
+            # Once locked, the label still carries live window confirmations.
+            palette = box.palette()
+            palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText,
+                             palette.color(QPalette.ColorGroup.Active, QPalette.ColorRole.WindowText))
+            box.setPalette(palette)
+            self.context_boxes[role] = box
+            row.addWidget(box)
             status = QLabel("未创建")
             row.addWidget(status)
             self.role_widgets[role] = (model, effort, status)
@@ -414,6 +446,10 @@ class MainWindow(QMainWindow):
         self.draft.setFont(chat_font)
         self.draft.send_mode = self.preferences.send_mode
         retranslate_children(self)
+        self.communication_details.setText(translate("显示详细信息"))
+        self._redisplay_communication()
+        for role in ROLES:
+            self._render_context(role)
         self._render_provider_retries()
         self._render_device_login()
         self._render_auto_save_targets()
@@ -574,6 +610,10 @@ class MainWindow(QMainWindow):
         self.initialized = response.get("ok") is True
         if self.initialized:
             result = response.get("result") or {}
+            capability = result.get("communication_log")
+            self.communication_live = isinstance(capability, dict) and capability.get("newest_first") is True
+            self.communication_id = capability.get("communication_id") if self.communication_live else None
+            self._show_latest_communication()
             self._computer_use_status(result.get("roles"))
             self._accept_model_lock(result.get("model_lock"))
             if self.remote_mode:
@@ -632,6 +672,11 @@ class MainWindow(QMainWindow):
         self._approval_stopped = False
         self._reset_pagination_state()
         self.models = []
+        self.context_ranges.clear()
+        self.context_receipts.clear()
+        for role, box in self.context_boxes.items():
+            box.setChecked(False)
+            self._render_context(role)
         for model, effort, status in self.role_widgets.values():
             model.blockSignals(True)
             model.clear()
@@ -868,10 +913,49 @@ class MainWindow(QMainWindow):
             effort.addItem(value, value)
         effort.setCurrentIndex(max(0, effort.findData(previous)))
         effort.blockSignals(False)
+        sizes = context_range(row)
+        choice = (combo.currentData(), *sizes) if sizes else None
+        if not choice or choice != self.context_ranges.get(role):
+            self.context_boxes[role].setChecked(False)
+            self.context_receipts.pop(role, None)
+        self.context_ranges[role] = choice
+        self._render_context(role)
         self.update_controls()
 
+    def _render_context(self, role):
+        box = self.context_boxes[role]
+        choice = self.context_ranges.get(role)
+        label = translate("最大上下文窗口")
+        if not choice:
+            box.setText(label)
+            box.setToolTip(translate("请选择支持扩展窗口的模型。若缺少窗口信息，请刷新可用模型。"))
+            return
+        _, base, maximum = choice
+        sizes = f"{window_size(base)} → {window_size(maximum)}"
+        tip = translate("使用此模型的最大上下文窗口。较长的对话可能增加用量和响应时间。")
+        receipt = self.context_receipts.get(role)
+        if receipt and box.isChecked():
+            status = "待确认"
+            size = window_size(maximum)
+            actual = receipt.get("actual")
+            if type(actual) is int and actual > 0:
+                status = {"confirmed": "已确认", "mismatch": "窗口不符"}.get(receipt.get("status"), "已回报")
+                tip = translate("有效输入窗口") + f" · {actual:,} tokens"
+                if status != "已确认":
+                    label = translate("有效输入")
+                    size = f"{actual:,}"
+            else:
+                tip = translate("等待此角色的首份窗口用量回执。")
+            box.setText(f"{label} {size} · {translate(status)}")
+            tip = f"{sizes}\n{tip}"
+        else:
+            box.setText(f"{label} {sizes}")
+        box.setToolTip(tip)
+
     def selections(self):
-        return {role: {"model": combo.currentData(), "effort": effort.currentData()}
+        return {role: {"model": combo.currentData(), "effort": effort.currentData(),
+                       **({"use_max_context": True} if self.context_ranges.get(role)
+                          and self.context_boxes[role].isChecked() else {})}
                 for role, (combo, effort, _) in self.role_widgets.items()}
 
     def start_roles(self):
@@ -886,10 +970,16 @@ class MainWindow(QMainWindow):
     def _roles_response(self, response):
         self.roles_pending = False
         if response.get("ok"):
-            self._computer_use_status((response.get("result") or {}).get("roles"))
+            roles = (response.get("result") or {}).get("roles")
+            self._computer_use_status(roles)
             self.roles_started = True
-            for _, _, status in self.role_widgets.values():
+            for role, (_, _, status) in self.role_widgets.items():
                 status.setText("已创建")
+                if self.context_boxes[role].isChecked():
+                    state = roles.get(role) if isinstance(roles, dict) else None
+                    context = state.get("context") if isinstance(state, dict) else None
+                    self.context_receipts.setdefault(role, context if isinstance(context, dict) else {"status": "pending"})
+                    self._render_context(role)
         self.update_controls()
 
     def send(self):
@@ -1345,10 +1435,13 @@ class MainWindow(QMainWindow):
             return "超大单条记录按连续片段显示；点击下一页查看后续，正文未截断"
         if isinstance(fragment, dict):
             return "超大单条记录的最后片段；全部片段可依次查看"
-        return "每页最多32条；保留全部字段与完整正文"
+        return "最新消息在上，每页最多32条"
 
     def _communication_label_text(self, index, total, result, has_more=False):
-        return self._page_text(index, total, has_more=has_more) + " · " + self._communication_notice(result)
+        notice = self._communication_notice(result)
+        if self.communication_pending > self.communication_version or self.communication_legacy_updates:
+            notice += " · 有更新，刷新可回到最新消息"
+        return self._page_text(index, total, has_more=has_more) + " · " + notice
 
     def _read_ready(self):
         return (self.initialized and not self._closing and not self.transport_failed and not self.session_terminal
@@ -1361,6 +1454,8 @@ class MainWindow(QMainWindow):
         self.learning_generation += 1
         self.experience_generation += 1
         self.communication_generation += 1
+        self.communication_legacy_updates.clear()
+        self.communication_pending = self.communication_version
         self.save_context_generation += 1
         self.learning_loading = self.experience_loading = self.communication_loading = False
         self.save_context_loading = self.save_context_deleting = self.save_context_binding = False
@@ -1374,6 +1469,9 @@ class MainWindow(QMainWindow):
         self.learning_pages = []
         self.experience_pages = []
         self.communication_pages = []
+        self.communication_live = False
+        self.communication_id = None
+        self.communication_version = self.communication_pending = 0
         self.learning_page_index = self.experience_page_index = self.communication_page_index = -1
         self.learning_rows = []
         self.learning_list.blockSignals(True)
@@ -1403,8 +1501,12 @@ class MainWindow(QMainWindow):
         self.communication_refresh = self.button("刷新交流记录", lambda: self.load_communication(False), bar)
         self.communication_prev = self.button("上一页", self.prev_communication, bar)
         self.communication_next = self.button("下一页", lambda: self.load_communication(True), bar)
+        self.communication_details = QCheckBox()
+        self.communication_details.toggled.connect(self._redisplay_communication)
+        bar.addWidget(self.communication_details)
         layout.addLayout(bar)
         self.communication_label = QLabel(self._communication_label_text(-1, 0, None))
+        self.communication_label.setWordWrap(True)
         layout.addWidget(self.communication_label)
         self.communication_json = QPlainTextEdit()
         self.communication_json.setReadOnly(True)
@@ -1412,23 +1514,40 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.communication_json)
         self.communication_page = page
         self.tabs.addTab(page, "交流记录")
+        self.tabs.currentChanged.connect(self._show_latest_communication)
+        self.communication_json.verticalScrollBar().valueChanged.connect(self._communication_scrolled)
+
+    def _communication_scrolled(self, value):
+        if value == 0 and (self.communication_pending > self.communication_version or self.communication_legacy_updates):
+            QTimer.singleShot(0, self, self._show_latest_communication)
+
+    def _redisplay_communication(self):
+        if self.communication_pages:
+            scroll = self.communication_json.verticalScrollBar()
+            position = scroll.value()
+            self._render_communication_page()
+            scroll.setValue(position)
 
     def _communication_tab_active(self):
         return self.tabs.currentWidget() is self.communication_page
 
-    def _reset_communication_pagination(self, notice="新关卡已开始，交流记录已重置"):
+    def _reset_communication_pagination(self, communication_id=None):
         # Rotation is scoped to the communication pager: learning, experience
         # and save-context views keep their caches and selections.
         self.communication_generation += 1
         self.communication_loading = False
+        self.communication_id = communication_id
+        self.communication_version = self.communication_pending = 0
+        self.communication_legacy_updates.clear()
         self.communication_cursor = None
         self.communication_pages = []
         self.communication_page_index = -1
         self.communication_json.clear()
-        self.communication_label.setText(self._page_text(-1, 0) + " · " + notice)
+        self.communication_label.setText(self._page_text(-1, 0) + " · 新关卡已开始，交流记录已重置")
         self.update_controls()
 
-    def _retry_stale_communication(self, retried, refresh=True):
+    def _retry_stale_communication(self, retried, communication_id=None):
+        self._reset_communication_pagination(communication_id)
         if retried:
             self.communication_loading = False
             self.communication_label.setText(
@@ -1436,11 +1555,73 @@ class MainWindow(QMainWindow):
             self.diagnostic("交流记录游标再次失效；已停止自动重试，避免无限刷新。")
             self.update_controls()
             return
-        self._reset_communication_pagination()
-        if refresh:
-            self._refresh_communication(retried=True)
+        self._refresh_communication(retried=True)
+
+    def _following_communication(self):
+        return (self.communication_page_index <= 0 and self.communication_json.verticalScrollBar().value() == 0
+                and not self.communication_json.textCursor().hasSelection())
+
+    def _show_latest_communication(self):
+        if (not self._read_ready() or self._stop_pending or self._restart_pending
+                or self.communication_loading or not self._communication_tab_active()):
+            return
+        if not self.communication_pages:
+            self._refresh_communication()
+        elif self.communication_pending > self.communication_version or self.communication_legacy_updates:
+            if not self._following_communication():
+                index = self.communication_page_index
+                self.communication_label.setText(self._communication_label_text(
+                    index, len(self.communication_pages), self.communication_pages[index],
+                    has_more=self.communication_cursor is not None))
+            elif self.communication_live:
+                self._fetch_communication_page(None, automatic=True)
+            else:
+                self._apply_legacy_notices()
+
+    def _communication_changed(self, event):
+        if not self._read_ready() or self._stop_pending or self._restart_pending:
+            return
+        if self.communication_live:
+            version = event.get("version")
+            if (event.get("communication_id") != self.communication_id or type(version) is not int
+                    or version <= self.communication_pending):
+                return
+            self.communication_pending = version
         else:
-            self._fetch_communication_page(None, retried=True)
+            # An older Host only pushes final/timeout notices. Keep them while
+            # a manual forward crawl is in flight, without repeating that crawl.
+            identity, status = event.get("message_id"), event.get("status")
+            if (not isinstance(identity, str) or not identity or f"route_{status}" not in COMMUNICATION_STATES
+                    or not isinstance(event.get("text"), str)):
+                return
+            self.communication_legacy_updates[identity] = {
+                **{k: v for k, v in event.items() if k not in ("event", "status")}, "type": f"route_{status}"}
+        self._show_latest_communication()
+
+    def _communication_body(self, result):
+        fragment = result.get("record_fragment")
+        items = result.get("items", [])
+        if fragment:
+            if "fields" not in fragment:
+                return fragment["text"]
+            items = [{**fragment["fields"], "text": fragment["text"], "receipts": result["order"][0]["receipts"]}]
+        records = []
+        for item in items:
+            receipts = item.get("receipts") or []
+            state = (receipts[-1] if receipts else item).get("type")
+            sender, target = item.get("from"), item.get("to")
+            stamp = item.get("created_at_utc") or item.get("at_utc") or ""
+            if re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z", stamp):
+                stamp = stamp[:19].replace("T", " ") + " UTC"
+            heading = " · ".join(filter(None, (stamp,
+                translate(ALERT_ROLES.get(sender, sender)) + " → " + translate(ALERT_ROLES.get(target, target)),
+                translate(COMMUNICATION_STATES.get(state, state or "")))))
+            record = heading + "\n" + item.get("text", "")
+            if self.communication_details.isChecked():
+                metadata = {k: v for k, v in item.items() if k != "text"}
+                record += "\n" + pretty(metadata)
+            records.append(record)
+        return "\n\n".join(records)
 
     def _render_communication_page(self):
         index = self.communication_page_index
@@ -1449,23 +1630,67 @@ class MainWindow(QMainWindow):
             self.update_controls()
             return
         result = self.communication_pages[index]
-        self.communication_json.setPlainText(pretty(result))
+        self.communication_json.setPlainText(self._communication_body(result))
         self.communication_label.setText(self._communication_label_text(
             index, len(self.communication_pages), result, has_more=self.communication_cursor is not None))
         self.update_controls()
 
-    def _finish_communication_refresh(self, generation, collected, continuation, trim=False):
+    @staticmethod
+    def _legacy_communication_pages(collected):
+        # Legacy pages contain raw lifecycle rows in oldest-first order.
+        # Keep consecutive pieces of one oversized row in reading order.
+        by_id, groups, fragments = {}, [], []
+        for page in collected:
+            if page.get("record_fragment"):
+                if not page["record_fragment"].get("continued") or not fragments:
+                    fragments = []
+                    groups.append(fragments)
+                fragments.append(page)
+            for item in page.get("items", []):
+                identity = item.get("message_id")
+                if identity and identity in by_id:
+                    by_id[identity].setdefault("receipts", []).append(
+                        {key: value for key, value in item.items() if key != "text"})
+                else:
+                    row = dict(item)
+                    groups.append(row)
+                    if identity:
+                        by_id[identity] = row
+        pages = []
+        for group in reversed(groups):
+            if isinstance(group, list):
+                pages.extend(group)
+            else:
+                if not pages or pages[-1].get("record_fragment") or len(pages[-1]["items"]) >= 32:
+                    pages.append({"items": []})
+                pages[-1]["items"].append(group)
+        return pages or [{"items": []}]
+
+    def _apply_legacy_notices(self):
+        for identity, notice in self.communication_legacy_updates.items():
+            prior = next((row for page in self.communication_pages for row in page.get("items", [])
+                          if row.get("message_id") == identity), None)
+            if prior is not None:
+                if (prior.get("receipts") or [prior])[-1].get("type") != notice["type"]:
+                    prior.setdefault("receipts", []).append({k: v for k, v in notice.items() if k != "text"})
+            else:
+                first = self.communication_pages[0]
+                if first.get("record_fragment") or len(first["items"]) >= 32:
+                    first = {"items": []}
+                    self.communication_pages.insert(0, first)
+                first["items"].insert(0, notice)
+        self.communication_legacy_updates.clear()
+        self._render_communication_page()
+
+    def _finish_communication_refresh(self, generation, collected, continuation):
         if generation != self.communication_generation:
             return
-        pages = list(collected)
-        if trim and len(pages) > 1:
-            while len(pages) > 1 and self._page_is_empty(pages[-1]):
-                pages.pop()
-        self.communication_pages = pages
-        self.communication_page_index = len(pages) - 1
+        self.communication_pages = self._legacy_communication_pages(collected)
+        self.communication_page_index = 0
         self.communication_cursor = continuation
         self.communication_loading = False
         self._render_communication_page()
+        self._show_latest_communication()
 
     def _crawl_communication(self, generation, cursor, collected, seen, retried=False):
         if generation != self.communication_generation:
@@ -1487,7 +1712,7 @@ class MainWindow(QMainWindow):
             collected.append(result)
             next_cursor = self._page_next_cursor(result)
             if next_cursor is None:
-                self._finish_communication_refresh(generation, collected, None, trim=True)
+                self._finish_communication_refresh(generation, collected, None)
                 return
             if next_cursor in seen:
                 self._finish_communication_refresh(generation, collected, None)
@@ -1503,43 +1728,72 @@ class MainWindow(QMainWindow):
                 self.update_controls()
 
     def _refresh_communication(self, retried=False):
+        if self.communication_live:
+            self._fetch_communication_page(None, retried)
+            return
         self.communication_generation += 1
         generation = self.communication_generation
         self.communication_loading = True
         self.update_controls()
         self._crawl_communication(generation, None, [], set(), retried)
 
-    def _fetch_communication_page(self, cursor, retried=False):
+    def _fetch_communication_page(self, cursor, retried=False, automatic=False):
         self.communication_generation += 1
         generation = self.communication_generation
         self.communication_loading = True
         self.update_controls()
+        args = {"limit": 32}
+        if cursor is not None:
+            args["cursor"] = cursor
+        cached = {}
+        if self.communication_live:
+            args["newest_first"] = True
+            if automatic:
+                cached = {row["sequence"]: row for row in self.communication_pages[0]["items"]}
+                args["known_sequences"] = list(cached)
+
         def received(response):
             if generation != self.communication_generation:
                 return
             self.communication_loading = False
-            if response.get("ok") is True:
-                result = self._response_result(response)
-                if isinstance(result, dict) and result.get("stale_cursor") is True:
-                    self._retry_stale_communication(retried, refresh=False)
-                    return
-                self.communication_pages.append(result)
-                self.communication_page_index = len(self.communication_pages) - 1
-                next_cursor = self._page_next_cursor(result)
-                self.communication_cursor = None if next_cursor == cursor else next_cursor
-                self._render_communication_page()
-            else:
+            if response.get("ok") is not True:
+                self.communication_label.setText("交流记录更新失败，请手动刷新")
                 self.update_controls()
-        args = {"limit": 32}
-        if cursor is not None:
-            args["cursor"] = cursor
+                return
+            result = self._response_result(response)
+            if result.get("stale_cursor") is True:
+                self._retry_stale_communication(retried, result.get("communication_id"))
+                return
+            if automatic and (not self._following_communication() or not self._communication_tab_active()):
+                self.update_controls()
+                self._show_latest_communication()
+                return
+            if self.communication_live:
+                if result.get("communication_id") != self.communication_id:
+                    self.communication_label.setText("交流记录更新失败，请手动刷新")
+                    self.update_controls()
+                    return
+                if not result.get("record_fragment"):
+                    cached.update({row["sequence"]: row for row in result["items"]})
+                    result["items"] = [{**cached[ref["sequence"]], "receipts": ref["receipts"]}
+                                       for ref in result["order"]]
+                if cursor is None:
+                    self.communication_version = result["version"]
+                    self.communication_pages = []
+            self.communication_pages.append(result)
+            self.communication_page_index = len(self.communication_pages) - 1
+            next_cursor = self._page_next_cursor(result)
+            self.communication_cursor = None if next_cursor == cursor else next_cursor
+            self._render_communication_page()
+            self._show_latest_communication()
+
         if self.request("communication_log", args, received) is None:
             if generation == self.communication_generation:
                 self.communication_loading = False
                 self.update_controls()
 
     def load_communication(self, next_page=False):
-        if self.communication_loading or self.transport_failed or not self._log_ready():
+        if self.communication_loading or self._stop_pending or self._restart_pending or not self._log_ready():
             return
         if next_page:
             if 0 <= self.communication_page_index < len(self.communication_pages) - 1:
@@ -1552,11 +1806,12 @@ class MainWindow(QMainWindow):
         self._refresh_communication()
 
     def prev_communication(self):
-        if self.communication_loading or self.transport_failed or not self._log_ready():
+        if self.communication_loading or self._stop_pending or self._restart_pending or not self._log_ready():
             return
         if 0 < self.communication_page_index < len(self.communication_pages):
             self.communication_page_index -= 1
             self._render_communication_page()
+            self._show_latest_communication()
 
     def _build_learning(self):
         from PySide6.QtWidgets import QListWidget
@@ -2359,6 +2614,16 @@ class MainWindow(QMainWindow):
         if kind == "provider_retry_status":
             self._provider_retry_event(event)
             return
+        if kind == "role_context":
+            receipt = event.get("context")
+            choice = self.context_ranges.get(role)
+            if (not self.session_terminal and (self.roles_started or self.roles_pending) and choice
+                    and self.context_boxes[role].isChecked() and isinstance(receipt, dict)
+                    and receipt.get("requested") == choice[2]):
+                self.context_receipts[role] = receipt
+                self._render_context(role)
+                self.diagnostic(pretty(event))
+            return
         if kind == "game_target":
             self.game_target = event.get("process") if not self.remote_mode else None
             return
@@ -2430,9 +2695,10 @@ class MainWindow(QMainWindow):
             if event_phase == "communication_log_rotated":
                 # A new communication log invalidates only its cursors and
                 # rendered pages; cached learning/experience/save views stay.
-                self._reset_communication_pagination()
-                if self._communication_tab_active() and self._log_ready():
-                    self.load_communication(False)
+                if self._read_ready() and (not self.communication_live or
+                                           event.get("previous_communication_id") in (None, self.communication_id)):
+                    self._reset_communication_pagination(event.get("communication_id"))
+                    self._show_latest_communication()
             if event_phase == HUMAN_TAKEOVER_PHASE:
                 if self.session_phase != HUMAN_TAKEOVER_PHASE:
                     self.session_phase = HUMAN_TAKEOVER_PHASE
@@ -2467,10 +2733,10 @@ class MainWindow(QMainWindow):
                 mode = event.get("operator_mode", event.get("mode"))
                 self.role_widgets[role][2].setText(" · ".join(str(value) for value in (phase, mode) if value))
             self.diagnostic(pretty(event))
-        elif kind == "route_notice":
-            # Internal role messages are already stored in the paged
-            # communication log; do not duplicate them in chat or diagnostics.
-            pass
+        elif kind in ("route_notice", "communication_changed"):
+            if self.communication_live == (kind == "communication_changed"):
+                self._communication_changed(event)
+            return
         else:
             self.diagnostic(pretty(event))
         self.update_controls()
@@ -2748,9 +3014,10 @@ class MainWindow(QMainWindow):
         valid = all(item["model"] and item["effort"] for item in self.selections().values())
         self.create_button.setEnabled(can_select and self.logged_in and valid and not self.roles_started
                                       and not self.roles_pending)
-        for model, effort, _ in self.role_widgets.values():
+        for role, (model, effort, _) in self.role_widgets.items():
             model.setEnabled(can_select)
             effort.setEnabled(can_select and bool(model.currentData()))
+            self.context_boxes[role].setEnabled(can_select and bool(self.context_ranges.get(role)))
         self.send_button.setEnabled(ready and self.roles_started and not self.voice.active and bool(self.draft.toPlainText().strip()))
         self.voice_button.setEnabled(not self._closing and self.voice.state != "transcribing")
         self.voice_cancel_button.setEnabled(self.voice.active and not self._closing)
@@ -2777,10 +3044,10 @@ class MainWindow(QMainWindow):
         self.experience_next.setEnabled(can_read_log and not self.experience_loading and
                                         (self.experience_page_index < len(self.experience_pages) - 1 or
                                          self.experience_cursor is not None))
-        self.communication_refresh.setEnabled(can_read_log and not self.communication_loading)
-        self.communication_prev.setEnabled(can_read_log and not self.communication_loading and
-                                           self.communication_page_index > 0)
-        self.communication_next.setEnabled(can_read_log and not self.communication_loading and
+        can_page = can_read_log and not (self.communication_loading or self._stop_pending or self._restart_pending)
+        self.communication_refresh.setEnabled(can_page)
+        self.communication_prev.setEnabled(can_page and self.communication_page_index > 0)
+        self.communication_next.setEnabled(can_page and
                                            (self.communication_page_index < len(self.communication_pages) - 1 or
                                             self.communication_cursor is not None))
         self.save_context_refresh.setEnabled(can_manage_save and not self.save_context_loading

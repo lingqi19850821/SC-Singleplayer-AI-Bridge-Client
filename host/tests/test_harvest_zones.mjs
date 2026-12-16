@@ -48,9 +48,12 @@ test('other roles retain the existing summary and source boundaries',()=>{
   for(const role of ['interaction','tactics']) assert.doesNotMatch(rolePrompt(role),/harvest_zones/);
 });
 
-test('only Operator gets the reminder to allow space for moving larvae',()=>{
-  const reminder = /Larvae move around.*Hatchery.*block construction.*farther away/i;
-  assert.match(rolePrompt('operator'), reminder);
+test('only Operator gets the moving larva and omitted position warning, without a fixed siting rule',()=>{
+  const reminder = /Larvae move around.*Hatchery.*block construction/i;
+  const operator = rolePrompt('operator');
+  assert.match(operator, reminder);
+  assert.match(operator, /API omits their live positions/);
+  assert.doesNotMatch(operator, /place buildings a little farther away/);
   for (const role of ['interaction', 'tactics']) assert.doesNotMatch(rolePrompt(role), reminder);
 });
 

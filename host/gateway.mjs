@@ -17,7 +17,12 @@ function keys(value,allowed,required=[]){if(!plain(value)||Object.keys(value).so
   throw new Error('unsupported request fields');}
 function string(value,maximum=2048){if(typeof value!=='string'||!value.trim()||Buffer.byteLength(value,'utf8')>maximum)
   throw new Error('invalid text field or byte limit exceeded');}
-function selection(value){keys(value,['model','effort'],['model','effort']);string(value.model,128);string(value.effort,32);}
+function selection(value){
+  keys(value,['model','effort','use_max_context'],['model','effort']);
+  string(value.model,128);string(value.effort,32);
+  if(value.use_max_context!==undefined&&typeof value.use_max_context!=='boolean')
+    throw new Error('invalid maximum context selection');
+}
 function page(value,maximum){keys(value,['cursor','limit']);
   if(value.cursor!==undefined)string(value.cursor);
   if(value.limit!==undefined&&(!Number.isSafeInteger(value.limit)||value.limit<1||value.limit>maximum))throw new Error('invalid page size');}
@@ -95,7 +100,15 @@ export function validateRequest(request){
       if(args.limit!==undefined&&(!Number.isSafeInteger(args.limit)||args.limit<1||args.limit>64))throw new Error('invalid page size');
       if(args.text_budget_bytes!==undefined&&(!Number.isSafeInteger(args.text_budget_bytes)||
         args.text_budget_bytes<1||args.text_budget_bytes>1048576))throw new Error('invalid experience text budget');break;
-    case 'communication_log':page(args,100);break;
+    case 'communication_log':{
+      if(args.newest_first!==true){page(args,100);break;}
+      const {newest_first,known_sequences=[],...paging}=args;
+      page(paging,100);
+      if(!Array.isArray(known_sequences)||known_sequences.length>(paging.limit??32)||
+          known_sequences.some(n=>!Number.isSafeInteger(n)||n<1))
+        throw new Error('invalid communication page cache');
+      break;
+    }
     case 'history_status':keys(args,[]);break;
     case 'history_configure':
       keys(args,['enabled','limit_mib'],['enabled','limit_mib']);
@@ -146,9 +159,32 @@ export function attachGateway(peer,{client,hostSettings={},onTerminal=()=>{}}){
   function send(value){try{peer.send(JSON.parse(JSON.stringify(value)));}catch(error){shutdown('controller_backpressure_or_transport_failure',{transport_code:error?.code});peer.close();}}
   function status(){return {roles:client.status(),model_lock:lock(),remote:remote(),stopped:client.stopped===true,
     game_binding_retry_available:client.gameBindingRetryAvailable===true};}
-  const event=value=>{if(!terminal)send(value);};client.on('event',event);
+  let subscribed;
+  const event=value=>{
+    // Once the paged view is subscribed, sending the same full body in a
+    // second event is redundant and can exceed the transport frame limit.
+    if(value.event==='route_notice'&&subscribed&&client.store===subscribed)return;
+    if(!terminal)send(value);
+  };client.on('event',event);
+  function unsubscribe(){
+    if(subscribed)subscribed.onCommunicationChanged=null;
+    subscribed=null;
+  }
+  function communicationLog(args){
+    const store=client.store;
+    if(args.newest_first&&store?.communicationIndex&&subscribed!==store){
+      unsubscribe();
+      subscribed=store;
+      store.onCommunicationChanged=(communication_id,version)=>{
+        if(!terminal&&!closing&&!client.stopped&&client.store===store&&subscribed===store)
+          send({event:'communication_changed',communication_id,version});
+      };
+    }
+    return client.communicationLog(args);
+  }
   const commands={
-    initialize:async()=>{await client.initialize(hostSettings.initialize??{});return {...status(),...await client.account()};},
+    initialize:async()=>{await client.initialize(hostSettings.initialize??{});return {...status(),...await client.account(),
+      ...(client.store?.communicationIndex?{communication_log:{newest_first:true,communication_id:client.store.communicationId}}:{})};},
     restart_session:()=>client.restartSession(),
     login:()=>client.login({mode:'device_code'}),cancel_login:()=>client.cancelLogin(),account:()=>client.account(),models:()=>client.models(),
     status,start_roles:args=>client.startRoles(args),set_selection:args=>client.setSelection(args),
@@ -163,7 +199,7 @@ export function attachGateway(peer,{client,hostSettings={},onTerminal=()=>{}}){
     },
     learning_list:args=>client.learningList({...args,durable:true}),learning_detail:args=>client.learningDetail({...args,durable:true}),
     experience_list:({role,...args})=>client.experience(role,{...args,operation:'list'}),
-    communication_log:args=>client.communicationLog(args),stop:()=>client.stop('human_stop'),
+    communication_log:communicationLog,stop:()=>client.stop('human_stop'),
     history_status:()=>client.historyStatus(),
     history_configure:args=>client.configureHistory(args),
     history_clear:args=>client.clearHistory(args),
@@ -175,15 +211,16 @@ export function attachGateway(peer,{client,hostSettings={},onTerminal=()=>{}}){
     close:async()=>{closing=true;closeResult='pending';client.stop('client_closed').catch(()=>{});return client.close();},
   };
   const message=raw=>{
-    let request;
+    let request,activeKey;
     try{request=validateRequest(raw);const next=Number(request.id);
       if(next<=lastId)throw new Error('replayed or out-of-order request ID');lastId=next;
       if(closing&&request.op!=='stop')throw new Error('game gateway is closing');
       if(!['initialize','restart_session','stop','close','status'].includes(request.op)&&!client.initialized)throw new Error('initialize first');
       const priority=['stop','close','cancel_login'].includes(request.op);
       if(pending.size>=16&&!priority)throw new Error('gateway busy; request was not executed');
-      if(active.has(request.op)&&request.op!=='send')throw new Error('same operation already pending');
-      active.add(request.op);
+      activeKey=request.op==='communication_log'?request.op+':'+client.store?.communicationId:request.op;
+      if(active.has(activeKey)&&request.op!=='send')throw new Error('same operation already pending');
+      active.add(activeKey);
     }catch{send({id:typeof raw?.id==='string'||typeof raw?.id==='number'?raw.id:null,ok:false,
       error:{message:'Request rejected by the game gateway; no operation was executed.'}});return;}
     // Dispatch starts synchronously. Stop/config locks must not wait for an
@@ -220,7 +257,7 @@ export function attachGateway(peer,{client,hostSettings={},onTerminal=()=>{}}){
       }
       send({id:request.id,ok:false,
         error:{message:'Game request failed; inspect the host status before retrying.',outcomeUnknown:error?.outcomeUnknown===true}});})
-      .finally(()=>{active.delete(request.op);pending.delete(task);if(request.op==='close'){
+      .finally(()=>{active.delete(activeKey);pending.delete(task);if(request.op==='close'){
         // send() queues asynchronously. Let the frontend receive the close ACK
         // and disconnect itself; destroying now would discard that receipt.
         closeTimer=setTimeout(()=>{shutdown('client_close_timeout');peer.close();},2000);closeTimer.unref?.();}});
@@ -228,7 +265,7 @@ export function attachGateway(peer,{client,hostSettings={},onTerminal=()=>{}}){
     // extend the controller's deadline for game and runtime withdrawal.
     if(request.op!=='close'&&!request.op.startsWith('history_'))pending.add(task);
   };
-  peer.on('message',message);peer.once('close',result=>{clearTimeout(closeTimer);client.off('event',event);
+  peer.on('message',message);peer.once('close',result=>{clearTimeout(closeTimer);client.off('event',event);unsubscribe();
     shutdown(closeResult==='not_requested'?'controller_disconnected':'client_closed',{transport_code:result?.code});});
-  return {detach(){peer.off('message',message);client.off('event',event);},pending};
+  return {detach(){peer.off('message',message);client.off('event',event);unsubscribe();},pending};
 }
