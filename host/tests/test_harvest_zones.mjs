@@ -48,6 +48,12 @@ test('other roles retain the existing summary and source boundaries',()=>{
   for(const role of ['interaction','tactics']) assert.doesNotMatch(rolePrompt(role),/harvest_zones/);
 });
 
+test('only Operator gets the reminder to allow space for moving larvae',()=>{
+  const reminder = /Larvae move around.*Hatchery.*block construction.*farther away/i;
+  assert.match(rolePrompt('operator'), reminder);
+  for (const role of ['interaction', 'tactics']) assert.doesNotMatch(rolePrompt(role), reminder);
+});
+
 test('manual and operator describe a display field, placement remains unchanged',()=>{
   const manual=readPlayerReference({mode:'topic',query:'automatically-supplied-fields'});
   const text=manual.excerpts.map(row=>row.text).join(' ');

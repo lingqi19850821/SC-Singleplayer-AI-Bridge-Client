@@ -71,6 +71,8 @@ If asked, specify your StarCraft Player ID. Choosing a mission normally leaves y
 
 Ordinary conversation stays with Interaction. Say explicitly when to relay a message, change the goal or use a particular role or tool. A request to check the screen permits observation. Specify any action separately. A queued order can still fail. Check the result in chat and on the game PC.
 
+**System alerts in Chat.** Desktop names the affected role once per request that receives HTTP 429. Retry counts and elapsed time remain above the tabs. If a completed reply has more line breaks than non-whitespace characters, Chat shows the role and both counts. A literal `\n` also counts as one line break.
+
 **Taking over a menu yourself.** When **Manual control (outside gameplay)** is available, click it and wait for confirmation before using the game PC. Finish your menu work, then click **End manual control and sync**. Interaction checks the screen and waits for instructions. During play, direct the team through chat and leave the game keyboard and mouse to the AI.
 
 **What the AI can see.** Fog of war still applies. A last sighting can be stale. The Operator can see the names and positions of your own units across the map and order already selected units offscreen. Precise current health, shields and energy depend on actual selection and what the panel shows. A minimap mark alone does not identify a unit. To get a fresh report, ask what was observed and when.
@@ -188,6 +190,8 @@ Open **Save management → Refresh saves** to inspect the list and select a cont
 
 日常聊天留在交流组。要转达给别人、改变目标、指定角色或工具时，请明确说出来。只要求查看画面时，AI 只应观察。需要操作时另外说明。指令进入队列后仍可能失败，请看交流页的结果和游戏画面。
 
+**交流页的系统提示。** 交流页会提示哪个角色触发了 HTTP 429。同一请求只提示一次，重试次数和持续时间仍显示在标签页上方。每条回复完成后，如果换行数大于非空白正文字符数，交流页会提示角色和两项计数。字面量 `\n` 也算一次换行。
+
 **自己操作菜单。** 当**人工接管(局外)** 可用时，点击并等到确认，再在游戏电脑上操作。完成后点**结束接管并同步**。交流组会重新查看画面，等你下一条指令。局内通过聊天指挥，把游戏键鼠留给 AI。
 
 **AI 能看到什么？** 战争迷雾仍然有效。敌方最后一次出现的位置可能已经过时。操作组能看到全图己方单位的名称和位置，也能给已经选中的屏外单位下令。精确的当前生命、护盾和能量取决于真实选中状态和面板显示。只看小地图色块无法确定单位身份。想了解最新情况，可以问它何时看到了什么。
@@ -304,6 +308,8 @@ Open **Save management → Refresh saves** to inspect the list and select a cont
 > 簡報是怎麼說任務目標的？只回答問題，保持目前計畫。
 
 日常聊天留在交流組。要轉達給別人、改變目標、指定角色或工具時，請明確說出來。只要求查看畫面時，AI 只應觀察。需要操作時另外說明。指令進入佇列後仍可能失敗，請看交流分頁的結果和遊戲畫面。
+
+**交流分頁的系統提示。** 交流分頁會提示哪個角色觸發了 HTTP 429。同一請求只提示一次，重試次數和持續時間仍顯示在分頁上方。每則回覆完成後，如果換行數大於非空白正文字元數，交流分頁會提示角色和兩項計數。字面值 `\n` 也算一次換行。
 
 **自己操作選單。** 當**人工接管(局外)** 可用時，按一下並等到確認，再在遊戲電腦上操作。完成後按**結束接管并同步**。交流組會重新查看畫面，等你下一條指令。局內透過聊天指揮，把遊戲的鍵盤和滑鼠留給 AI。
 

@@ -110,7 +110,10 @@ class PublicDesktopTests(unittest.TestCase):
                 window.preferences = replace(window.preferences, language=language)
                 window.apply_preferences()
                 self.assertIn(expected, window.provider_retry_label.text())
-            self.assertEqual(window.chat.toPlainText(), "")
+            self.assertEqual(window.chat.toPlainText().splitlines(), [
+                "[System] Tactics received HTTP 429.",
+                "[System] Unassigned role received HTTP 429.",
+            ])
             self.assertEqual(window.diagnostics.toPlainText(), "")
             self.assertTrue(window.stop_button.isEnabled())
             window.stop_button.click()
@@ -132,6 +135,10 @@ class PublicDesktopTests(unittest.TestCase):
         self.backend.event.emit({"event": "remote_disconnected"})
         self.assertEqual(len(window._provider_retries), 0)
         self.assertFalse(window.provider_retry_timer.isActive())
+        self.backend.event.emit({"event": "provider_retry_status", "role": "operator",
+            "request_id": "late", "phase": "failed", "attempt": 1, "elapsed_ms": 0})
+        self.backend.event.emit({"event": "assistant", "role": "operator", "text": "\n"})
+        self.assertEqual(window.chat.toPlainText().splitlines(), ["[System] Operator received HTTP 429."] * 2)
 
     def test_provider_retry_role_binding_can_change_during_request(self):
         for role, phase in ((None, "waiting"), ("tactics", "waiting"), ("tactics", "recovered")):
@@ -139,6 +146,93 @@ class PublicDesktopTests(unittest.TestCase):
                 "request_id": "same", "phase": phase, "attempt": 1, "elapsed_ms": 0})
         self.assertEqual(self.window.provider_retry_label.text(), "")
         self.assertEqual(self.window._provider_retries, {})
+        self.assertEqual(self.window.chat.toPlainText().count("HTTP 429"), 1)
+
+    def test_chat_reports_first_429_only_including_non_retryable_rejection(self):
+        send = self.backend.event.emit
+        event = {"event": "provider_retry_status", "role": "operator", "request_id": "one",
+                 "attempt": 1, "elapsed_ms": 0, "phase": "waiting"}
+        send(event)
+        self.assertEqual(self.window.chat.toPlainText(), "[System] Operator received HTTP 429.")
+        for phase in ("waiting", "waiting", "failed", "failed", "waiting"):
+            send({**event, "phase": phase, "attempt": 3})
+        for _ in range(2):
+            send({**event, "request_id": "quota", "phase": "failed", "role": "interaction"})
+        for phase in ("waiting", "recovered", "waiting"):
+            send({**event, "request_id": "two", "phase": phase})
+        self.assertEqual(self.window.chat.toPlainText().splitlines(), [
+            "[System] Operator received HTTP 429.",
+            "[System] Interaction received HTTP 429.",
+            "[System] Operator received HTTP 429.",
+        ])
+        self.assertEqual(self.window.provider_retry_label.text(), "")
+        self.assertEqual(self.backend.requests, [])
+
+    def test_chat_ignores_invalid_retries_and_late_alerts(self):
+        send = self.backend.event.emit
+        event = {"event": "provider_retry_status", "role": "operator", "request_id": "x",
+                 "attempt": 1, "elapsed_ms": 0, "phase": "waiting"}
+        for phase in ("waiting", "failed"):
+            for index, invalid in enumerate(({"attempt": 0}, {"attempt": True}, {"elapsed_ms": -1},
+                                             {"role": "invalid"}, {"request_id": ""})):
+                send({**event, "phase": phase, "request_id": f"{phase}-{index}", **invalid})
+        for phase in ("aborted", "recovered", "other"):
+            send({**event, "request_id": phase, "phase": phase})
+        self.backend.running = True
+        self.window.stop()
+        send(event)
+        send({**event, "phase": "failed"})
+        send({"event": "assistant", "role": "interaction", "text": "\n\n"})
+        self.assertEqual(self.window.chat.toPlainText(), "")
+        self.assertEqual(self.window.provider_retry_label.text(), "")
+
+    def test_chat_counts_each_completed_reply_without_a_minimum(self):
+        send = self.backend.event.emit
+        reply = {"event": "assistant", "role": "interaction", "phase": "final_answer"}
+        send({**reply, "text": "\n"})
+        send({**reply, "role": "operator", "text": " \r\n\t" * 4000})
+        send({"event": "assistant", "role": "tactics", "text": r"\n" * 3000})
+        send({**reply, "text": "好\n\n"})
+        self.assertEqual(self.window.chat.toPlainText().splitlines(), [
+            "[System] Interaction sent more line breaks than text characters (1 vs. 0).",
+            "[System] Operator sent more line breaks than text characters (4000 vs. 0).",
+            "[System] Tactics sent more line breaks than text characters (3000 vs. 0).",
+            "Interaction: 好", "", "",
+            "[System] Interaction sent more line breaks than text characters (2 vs. 1).",
+        ])
+        self.assertEqual(self.window.diagnostics.toPlainText(), "")
+        self.assertEqual(self.backend.requests, [])
+
+    def test_chat_ignores_equal_counts_normal_text_and_non_replies(self):
+        send = self.backend.event.emit
+        reply = {"event": "assistant", "role": "interaction"}
+        for body in ("", " \t", None, 10, "甲\n乙\n", "好\r\n", "🙂\n", "一二\n三四", "一行\n" * 2500):
+            send({**reply, "text": body})
+        send({**reply, "role": "tactics", "text": "机密\n\n\n"})
+        send({**reply, "role": "operator", "text": "OK\n\n"})
+        send({**reply, "phase": "commentary", "text": "a\n\n"})
+        send({**reply, "event": "route_notice", "text": "\n\n"})
+        send({**reply, "event": "diagnostic", "type": "agent_reasoning", "text": "\n\n"})
+        send({**reply, "source": "role_compaction", "text": "A\n\n"})
+        chat = self.window.chat.toPlainText()
+        self.assertEqual(chat.count("[System]"), 1)
+        self.assertIn("[System] Tactics sent more line breaks than text characters (3 vs. 2).", chat)
+        self.assertIn("一行\n" * 2500, chat)
+        self.assertNotIn("机密", chat)
+        self.assertIn("Tactics: 机密", self.window.diagnostics.toPlainText())
+        self.assertIn("Operator: OK", self.window.diagnostics.toPlainText())
+
+    def test_chat_alerts_follow_selected_language(self):
+        for language, notice, ratio in (
+            ("zh-Hans", "【系统提示】战术组触发了 HTTP 429。", "【系统提示】交流组的回复换行过多（2 个换行，1 个正文字符）。"),
+            ("zh-Hant", "【系統提示】戰術組觸發了 HTTP 429。", "【系統提示】交流組的回覆換行過多（2 個換行，1 個正文字元）。"),
+        ):
+            self.window.preferences = replace(self.window.preferences, language=language)
+            self.window.apply_preferences()
+            self.backend.event.emit({"event": "provider_retry_status", "role": "tactics",
+                "request_id": language, "phase": "waiting", "attempt": 1, "elapsed_ms": 0})
+            self.backend.event.emit({"event": "assistant", "role": "interaction", "text": r"好\n\n"})
+            self.assertEqual(self.window.chat.toPlainText().splitlines()[-3:], [notice, r"交流：好\n\n", ratio])
 
     def test_hot_switch_preserves_session_draft_and_role_selections(self):
         window = self.window

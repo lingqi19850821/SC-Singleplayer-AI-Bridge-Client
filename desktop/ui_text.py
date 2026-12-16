@@ -86,6 +86,14 @@ def localize(source):
 
 # Simplified Chinese source -> (English, Traditional Chinese)
 CATALOG = {
+    "【系统提示】{role}触发了 HTTP 429。": (
+        "[System] {role} received HTTP 429.", "【系統提示】{role}觸發了 HTTP 429。"),
+    "【系统提示】{role}的回复换行过多（{breaks} 个换行，{characters} 个正文字符）。": (
+        "[System] {role} sent more line breaks than text characters ({breaks} vs. {characters}).",
+        "【系統提示】{role}的回覆換行過多（{breaks} 個換行，{characters} 個正文字元）。"),
+    "交流组": ("Interaction", "交流組"),
+    "战术组": ("Tactics", "戰術組"),
+    "操作组": ("Operator", "操作組"),
     "{role}：429 已拒绝 {count} 次，持续 {seconds} 秒": ("{role}: 429 rejected {count} times, elapsed {seconds} s", "{role}：429 已拒絕 {count} 次，持續 {seconds} 秒"),
     "未指定角色": ("Unassigned role", "未指定角色"),
     "交流 / 剧情": ("Interaction / story", "交流 / 劇情"),

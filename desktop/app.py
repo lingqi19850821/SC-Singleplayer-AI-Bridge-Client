@@ -33,6 +33,7 @@ def activate_exact_game(target):
     return import_module("host.game_window_focus").activate_exact_game(target)
 
 ROLES = {"interaction": "交流 / 剧情", "tactics": "战术", "operator": "操作"}
+ALERT_ROLES = {"interaction": "交流组", "tactics": "战术组", "operator": "操作组", None: "未指定角色"}
 OUTSIDE_GAMEPLAY_PHASES = frozenset({"menu", "navigating", "briefing", "briefing_wait",
                                      "victory_wait", "awaiting_start"})
 GAMEPLAY_PHASES = frozenset({"playing", "binding", "loading", "handoff_ready", "releasing_cu",
@@ -60,6 +61,19 @@ def configure_application(application):
 
 def pretty(value):
     return json.dumps(value, ensure_ascii=False, indent=2)
+
+
+def excess_line_breaks(body: str) -> tuple[int, int] | None:
+    # Count a Windows line ending once. Some replies contain literal escape
+    # sequences. Normalize only the copy used for counting.
+    text = body.replace("\r\n", "\n").replace("\r", "\n")
+    text = text.replace(r"\r\n", "\n").replace(r"\n", "\n")
+    breaks = text.count("\n")
+    if breaks:
+        characters = sum(not char.isspace() for char in text)
+        if breaks > characters:
+            return breaks, characters
+    return None
 
 
 def catalog_rows(result):
@@ -2387,12 +2401,7 @@ class MainWindow(QMainWindow):
             if event.get("phase") not in (None, "final_answer"):
                 self.diagnostic(pretty(event))
             else:
-                body = event.get("text")
-                if isinstance(body, str) and body.strip():
-                    if role == "interaction":
-                        self.chat.appendPlainText(translate("交流：") + body)
-                    elif role in ("tactics", "operator"):
-                        self.diagnostics.appendPlainText(translate(ROLES[role]) + translate("：") + body)
+                self._show_reply(role, event.get("text"), from_model="source" not in event)
         elif kind == "account":
             account = event.get("account", event.get("result", event))
             # An asynchronous read can complete after sign-in has been confirmed.
@@ -2466,6 +2475,23 @@ class MainWindow(QMainWindow):
             self.diagnostic(pretty(event))
         self.update_controls()
 
+    def _show_reply(self, role, body, *, from_model):
+        if not isinstance(role, str) or role not in ROLES or not isinstance(body, str):
+            return
+        excess = excess_line_breaks(body) if from_model else None
+        # Leave real text in its usual channel, even when the reply also
+        # triggers an alert. A run of escaped newlines alone has no text.
+        if body.strip() and (excess is None or excess[1] > 0):
+            if role == "interaction":
+                self.chat.appendPlainText(translate("交流：") + body)
+            else:
+                self.diagnostics.appendPlainText(translate(ROLES[role]) + translate("：") + body)
+        if excess and not (self.session_terminal or self._stop_pending or self._closing):
+            breaks, characters = excess
+            self.chat.appendPlainText(translate(
+                "【系统提示】{role}的回复换行过多（{breaks} 个换行，{characters} 个正文字符）。"
+            ).format(role=translate(ALERT_ROLES[role]), breaks=breaks, characters=characters))
+
     def _provider_retry_event(self, event):
         role, request_id, phase = event.get("role"), event.get("request_id"), event.get("phase")
         if role not in (*ROLES, None) or not isinstance(request_id, str) or not request_id:
@@ -2473,14 +2499,20 @@ class MainWindow(QMainWindow):
         # Request identity remains stable even if a thread is bound to a role
         # after its first status was emitted.
         key = request_id
-        if phase in {"recovered", "aborted", "failed"}:
+        attempt, elapsed = event.get("attempt"), event.get("elapsed_ms")
+        valid = type(attempt) is int and attempt > 0 and type(elapsed) is int and elapsed >= 0
+        active = not (self.session_terminal or self._stop_pending or self._closing)
+        finished = key in self._provider_retry_finished
+        # A non-retryable 429 (e.g. exhausted quota) has only a failed summary.
+        # Transport failures without a rejection have no positive attempt count.
+        if active and valid and not finished and key not in self._provider_retries and phase in ("waiting", "failed"):
+            self.chat.appendPlainText(translate("【系统提示】{role}触发了 HTTP 429。").format(
+                role=translate(ALERT_ROLES[role])))
+        if phase in ("recovered", "aborted", "failed"):
             self._provider_retries.pop(key, None)
             self._provider_retry_finished.append(key)
         elif phase == "waiting":
-            attempt, elapsed = event.get("attempt"), event.get("elapsed_ms")
-            if (self.session_terminal or self._stop_pending or self._closing or
-                    key in self._provider_retry_finished or type(attempt) is not int or attempt < 1 or
-                    type(elapsed) is not int or elapsed < 0):
+            if not active or not valid or finished:
                 return
             now = time.monotonic()
             previous = self._provider_retries.get(key)

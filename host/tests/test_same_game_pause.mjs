@@ -145,8 +145,7 @@ async function fixture(t) {
     assert.equal(grant.status, 'control_authorized', JSON.stringify(grant));
     return {...args, execution_id: grant.execution_id};
   }
-  async function pause(save = false, text = save ? '存一份，然后保持暂停。' : '请先暂停。') {
-    const task = await open(text);
+  async function holdMenu(save) {
     if (save) {
       await writeFile(join(profile, 'now.sng'), 'fixture');
       const result = await tool('interaction', 'scapi_save_context',
@@ -156,6 +155,10 @@ async function fixture(t) {
     }
     game.menu = true;
     photo();
+  }
+  async function pause(save = false, text = save ? '存一份，然后保持暂停。' : '请先暂停。') {
+    const task = await open(text);
+    await holdMenu(save);
     return task;
   }
   const api = (task, executor = 'operator') => command({...task, control: 'api', executor});
@@ -168,7 +171,7 @@ async function fixture(t) {
     return task;
   }
   return {client, s, game, cu, trace, messages, actions, command, observe, ready, compact, action,
-    request, photo, open, pause, api, report, resume};
+    request, photo, open, pause, holdMenu, api, report, resume, tool};
 }
 
 for (const [save, text] of [[false, '继续'], [true, '把菜单关掉，接着打。提醒战术组留意东侧。']]) {
@@ -274,6 +277,154 @@ test('pre-existing Operator protection defers ordinary CU without touching the n
   assert.equal(h.messages.interaction.at(-1).command_request_id, request.command_request_id);
   assert.equal((await h.command(request)).status, 'control_authorized');
   assert.ok(h.cu.admission && !h.game.armed);
+});
+
+// Exercise the real ready -> driver notice -> coordinator -> supervisor path.
+// Calling rolePrepared by hand after clearing protection misses the ordering bug.
+async function compactDuringPlay(t, {external = false} = {}) {
+  const h = await fixture(t);
+  const driver = h.client.operator;
+  driver.informationState.run = run;
+  const phases = [];
+  h.game.control = async ({phase, thread_id, run_ref, generation}) => {
+    assert.equal(thread_id, 'operator');
+    assert.equal(run_ref, run);
+    assert.equal(generation, driver.protection.generation);
+    phases.push(phase);
+    if (phase === 'start') {
+      h.game.menu = true;
+      return {status: 'compacting', pause_confirmed: true};
+    }
+    if (phase === 'complete')
+      return {status: 'awaiting_ready', pause_confirmed: true, delivery_barrier: '1'};
+    if (external && phase === 'ready') return {status: 'preserved_pause', ready_confirmed: true};
+    assert.equal(phase, external ? 'observe_pause' : 'ready');
+    if (external) assert.equal(h.game.menu, false);
+    else h.game.menu = false;
+    return {status: external ? 'externally_resumed' : 'resumed', native_resume_confirmed: true,
+      gameplay_allowed: true};
+  };
+  h.game.deliveredThrough = async id => { assert.equal(id, '1'); phases.push('barrier'); };
+  h.compact('started');
+  await driver.protectionTail;
+  const retries = () => h.messages.interaction.filter(m => m.authorization === 'retry_player_menu_command');
+  const contextReady = () => h.tool('operator', 'scapi_context_ready',
+    {run_ref: run, generation: driver.protection.generation, ready: true});
+  async function finishCompaction() {
+    h.compact('completed');
+    await driver.recoveryTask;
+    assert.deepEqual(phases, ['start', 'complete', 'barrier']);
+    assert.equal(retries().length, 0);
+    assert.equal(h.cu.admission, false);
+  }
+  async function recover() {
+    await finishCompaction();
+    const reply = await contextReady();
+    await settle();
+    return reply;
+  }
+  return {...h, driver, phases, retries, contextReady, finishCompaction, recover};
+}
+
+test('one player message during Operator compaction wakes the original pause and save after ready', async t => {
+  const h = await compactDuringPlay(t);
+  const task = await h.request('等operator压缩完，暂停并存档');
+  assert.equal((await h.command(task)).status, 'waiting_for_operator_compaction');
+  assert.equal((await h.recover()).status, 'resumed');
+  assert.equal((await h.contextReady()).status, 'resumed');
+  await settle();
+  assert.equal(h.retries().length, 1);
+  assert.equal(h.cu.admission, false);
+  const {command_request_id, source_text} = h.retries()[0];
+  assert.equal(command_request_id, task.command_request_id);
+  assert.equal(source_text, task.source_text);
+  assert.equal(h.messages.operator.concat(h.messages.tactics).some(m => m.authorization === 'retry_player_menu_command'), false);
+  assert.equal((await h.command({...task, source_text: '继续'})).status, 'rejected');
+  assert.equal((await h.command({...task, command_request_id, source_text})).status, 'control_authorized');
+  assert.equal((await h.command(task)).status, 'rejected');
+  await h.holdMenu(true);
+  assert.ok(h.cu.admission && h.game.menu && !h.game.armed && !h.s.actionsAllowed);
+  assert.equal((await h.action()).reason, 'session_gameplay_not_released');
+});
+
+test('native ready wakes only the latest pending request and never fabricates a request', async t => {
+  for (const pending of [false, true]) {
+    const h = await compactDuringPlay(t);
+    const expected = [];
+    if (pending) {
+      for (const text of ['先存档', '改为只暂停']) {
+        const task = await h.request(text);
+        assert.equal((await h.command(task)).status, 'waiting_for_operator_compaction');
+        expected[0] = task.command_request_id;
+      }
+    }
+    assert.equal((await h.recover()).status, 'resumed');
+    assert.deepEqual(h.retries().map(m => m.command_request_id), expected);
+    assert.equal(h.cu.admission, false);
+    if (!pending) assert.equal((await h.action()).result.status, 'applied');
+  }
+});
+
+test('preserved pause waits for external resume before waking Interaction', async t => {
+  const h = await compactDuringPlay(t, {external: true});
+  const task = await h.request('压缩完先保存');
+  assert.equal((await h.command(task)).status, 'waiting_for_operator_compaction');
+  t.mock.timers.enable({apis: ['setTimeout']});
+  assert.equal((await h.recover()).status, 'preserved_pause');
+  assert.ok(h.game.menu && !h.cu.admission && !h.retries().length);
+  h.game.menu = false;
+  t.mock.timers.tick(h.driver.preservedPauseCheckMs);
+  await h.driver.protection.pauseObservationTask;
+  await settle();
+  assert.equal(h.phases.at(-1), 'observe_pause');
+  assert.deepEqual(h.retries().map(m => m.command_request_id), [task.command_request_id]);
+  assert.equal((await h.contextReady()).status, 'externally_resumed');
+});
+
+test('a new compaction supersedes late native ready without waking the waiting request early', async t => {
+  const h = await compactDuringPlay(t);
+  const task = await h.request('压缩好后暂停');
+  assert.equal((await h.command(task)).status, 'waiting_for_operator_compaction');
+  await h.finishCompaction();
+  const started = Promise.withResolvers(), unblock = Promise.withResolvers();
+  const control = h.game.control;
+  h.game.control = async args => {
+    const result = await control(args);
+    if (args.phase === 'ready') { started.resolve(); await unblock.promise; }
+    return result;
+  };
+  const late = h.contextReady();
+  await started.promise;
+  const params = {threadId: 'operator', turnId: 'turn', item: {id: 'next', type: 'contextCompaction'}};
+  h.client.receive({method: 'item/started', params});
+  unblock.resolve();
+  assert.equal((await late).reason, 'superseded_context_readiness');
+  await h.driver.protectionTail;
+  assert.equal(h.client.roles.operator.phase, 'compacting');
+  assert.equal(h.retries().length, 0);
+  h.client.receive({method: 'item/completed', params});
+  await h.driver.recoveryTask;
+  assert.equal((await h.contextReady()).status, 'resumed');
+  await settle();
+  assert.deepEqual(h.retries().map(m => m.command_request_id), [task.command_request_id]);
+});
+
+test('Stop before native ready returns revokes the pending menu wakeup', async t => {
+  const h = await compactDuringPlay(t);
+  const task = await h.request('暂停并存档');
+  assert.equal((await h.command(task)).status, 'waiting_for_operator_compaction');
+  const control = h.game.control;
+  h.game.control = async args => {
+    const result = await control(args);
+    if (args.phase === 'ready') {
+      h.client.stopped = true;
+      h.s.stop();
+    }
+    return result;
+  };
+  await h.recover();
+  assert.equal(h.s.phase, 'stopped');
+  assert.ok(!h.cu.admission && !h.retries().length);
 });
 
 test('unowned menu or blocked protection before CU grant cannot become a player pause', async t => {

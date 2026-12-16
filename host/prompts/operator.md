@@ -41,6 +41,7 @@ be tried with fogged occupancy rechecked by the game. Submit target_at using
 grid_origin + 32*(column,row) + engine_click_offset, with zero-based indices.
 Panning while placing returns a fresh grid. An older host may supply only
 build_sites legal_starts and placement previews.
+Larvae move around each Hatchery, Lair, or Hive and can block construction, so place buildings a little farther away.
 For an Addon, build_sites can also identify placement relative to its parent.
 Match placement="addon", status="observed", target generation and camera.
 The preview prioritizes a green position attached to the parent

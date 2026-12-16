@@ -293,7 +293,8 @@ export class SessionSupervisor {
       if(menu)menu.reopening=true;
       delete request.waitingForOperator;
       return this.deliver('interaction',[{type:'host_session_phase',authorization:'retry_player_menu_command',
-        command_request_id:request.id,instruction:'操作组压缩已结束。用同一条玩家指令的完整原文和请求编号重新申请 CU，收到当前授权前保持菜单暂停。'}],
+        command_request_id:request.id,source_text:request.message,
+        instruction:'操作组压缩已结束。现在用同一请求编号和完整原文重新调用 scapi_player_command 申请 CU，无需玩家重复。授权前保持已有暂停，授权后先核实画面，再按原指令操作。'}],
         {guard:()=>current()&&this.currentPlayerSource(request)&&!request.consumed});
     }
     if(menu?.suspended&&!menu.reopening){
@@ -1529,7 +1530,7 @@ export class SessionSupervisor {
         (this.phase==='playing'||this.phase==='player_control'&&this.playerMenuOwnsCu())){
         source.waitingForOperator=this.operationToken();
         return {status:'waiting_for_operator_compaction',command_request_id:source.id,
-          instruction:'保持菜单暂停，暂不操作。收到 retry_player_menu_command 后以同一请求和完整原文申请 CU。'};
+          instruction:'暂不操作，保留已有的玩家暂停。收到 retry_player_menu_command 后以同一请求和完整原文申请 CU。'};
       }
       if(lifecycle_action==='continue_episode'&&(this.phase!=='victory_wait'||args.control!=='computer_use'||args.executor!=='interaction'||allow_start))
         return bad('verified_victory_and_explicit_continue_required');

@@ -221,8 +221,24 @@ export class CodexPlayerDriver extends EventEmitter {
       return this.deferNativeControl(protection,phase,extra,result);
     this.diagnose('compaction_protection',{phase,threadId:this.threadId,run_ref:protection.run,
       generation:protection.generation,result});
-    if(phase!=='observe_pause'||result.status!=='preserved_pause')
+    // A resume notice synchronously wakes pending player commands. Publish it
+    // only after the caller validates the receipt and commits the new phase.
+    if(!['resumed','externally_resumed'].includes(result.status)&&
+       (phase!=='observe_pause'||result.status!=='preserved_pause'))
       this.emit('hostNotice',{type:'compaction_protection',phase,result});
+    return result;
+  }
+  commitResume(p,phase,result) {
+    if(this.protection!==p||this.closing||this.failed||this.nativeControlSuspended||
+        (this.hostRun??this.informationState.run)!==p.run)
+      return this.supersededNativeControl(result);
+    p.phase='resumed';
+    if(phase==='observe_pause'){
+      // Duplicate readiness must now return the observed external resume.
+      p.externalResumeConfirmed=true;
+      p.readyTask=Promise.resolve(result);
+    }
+    this.emit('hostNotice',{type:'compaction_protection',phase,result});
     return result;
   }
   supersededNativeControl(result={}) {
@@ -273,7 +289,7 @@ export class CodexPlayerDriver extends EventEmitter {
     if(this.closing||this.failed)throw new Error('driver stopped during native control resume');
     if(result.status==='deferred')return result;
     if(['resumed','externally_resumed'].includes(result.status)&&result.native_resume_confirmed===true){
-      p.phase='resumed';return result;
+      return this.commitResume(p,'start',result);
     }
     if(result.status==='preserved_pause'&&result.ready_confirmed===true){
       p.phase='preserved_pause';this.watchPreservedPause(p);return result;
@@ -307,11 +323,7 @@ export class CodexPlayerDriver extends EventEmitter {
         if(this.closing||this.failed||this.protection!==p)return;
         if(result.status==='deferred')return result;
         if(result.status==='externally_resumed'&&result.native_resume_confirmed===true&&result.gameplay_allowed===true) {
-          p.phase='resumed';p.externalResumeConfirmed=true;
-          // A later duplicate readiness response reflects the observed live
-          // result instead of permanently returning the original human pause.
-          p.readyTask=Promise.resolve(result);
-          return result;
+          return this.commitResume(p,'observe_pause',result);
         }
         if(result.status!=='preserved_pause')
           throw new Error('preserved pause observation failed: '+(result.reason??result.status));
@@ -455,7 +467,7 @@ export class CodexPlayerDriver extends EventEmitter {
       if(result.status==='deferred')return result;
       if(result.status==='resumed'&&result.native_resume_confirmed===true&&result.gameplay_allowed===true) {
         clearTimeout(p.readyTimer);
-        p.phase='resumed';return result;
+        return this.commitResume(p,'ready',result);
       }
       if(result.status==='preserved_pause'&&result.ready_confirmed===true){
         clearTimeout(p.readyTimer);p.phase='preserved_pause';this.watchPreservedPause(p);return result;
