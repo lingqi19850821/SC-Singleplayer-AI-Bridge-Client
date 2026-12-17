@@ -71,13 +71,13 @@ If asked, specify your StarCraft Player ID. Choosing a mission normally leaves y
 
 > What did the briefing say about our objective? Just answer, keep the current plan.
 
-Ordinary conversation stays with Interaction. Say explicitly when to relay a message, change the goal or use a particular role or tool. A request to check the screen permits observation. Specify any action separately. A queued order can still fail. Check the result in chat and on the game PC.
+Ordinary conversation stays with Interaction. Say explicitly when to relay a message, change the goal or use a particular role or tool. A request to check the screen permits observation. Specify any action separately. A queued order can still fail. Check the result in chat and on the game PC. If you ask why Operator made a move, Interaction asks through Tactics. The question leaves the current orders in place.
 
 **System alerts in Chat.** Desktop names the affected role once per request that receives HTTP 429. Retry counts and elapsed time remain above the tabs. If a completed reply has more line breaks than non-whitespace characters, Chat shows the role and both counts. A literal `\n` also counts as one line break.
 
 **Taking over a menu yourself.** When **Manual control (outside gameplay)** is available, click it and wait for confirmation before using the game PC. Finish your menu work, then click **End manual control and sync**. Interaction checks the screen and waits for instructions. During play, direct the team through chat and leave the game keyboard and mouse to the AI.
 
-**What the AI can see.** Fog of war still applies. A last sighting can be stale. The Operator can see the names and positions of your own units across the map and order already selected units offscreen. Precise current health, shields and energy depend on actual selection and what the panel shows. A minimap mark alone does not identify a unit. To get a fresh report, ask what was observed and when.
+**What the AI can see.** Fog of war still applies. A last sighting can be stale. The Operator can see the names and positions of your own units across the map and order already selected units offscreen. Precise current health, shields and energy depend on actual selection and what the panel shows. A minimap mark alone does not identify a unit. To get a fresh report, ask what was observed and when. When Operator requests the minimap, it can also inspect the current game view. Tactics receives the minimap without the main view.
 
 ### 5. Pause, resume or end a session
 
@@ -93,9 +93,9 @@ A timeout or lost connection leaves the outcome uncertain. Check Host and StarCr
 
 ### 6. Save, load or restart
 
-- **Save and pause.** Send “Save as base01 and stay paused.” Check the game save and the context result separately. Without a request to remain paused, play normally resumes after saving.
+- **Save and pause.** Send “Save as base01 and stay paused.” Check the game save and the context result separately. Without a request to remain paused, play normally resumes after saving. If the same Save dialog stays open, Host checks the file. Interaction can click Save once more only when the first click was confirmed, the name still matches, Save is enabled and the file has not changed.
 - **Continue later.** With the roles running, send “Load base01 for Player ID Alex and continue.” Substitute your own ID and save name. The AI can load from the menu or during play. A matching context restores information such as the briefing and recent dialogue. Without it, ask the AI to check Mission Objectives and explain your plan.
-- **Restart from the beginning.** Send “Restart this mission from the beginning without loading a save.” Unsaved progress in this attempt will be lost. Tactical checkpoints are separate. Tactics can request saves or loads during play. Its successful saves have a five-minute cooldown and do not write a player context.
+- **Restart from the beginning.** Send “Restart this mission from the beginning without loading a save.” Unsaved progress in this attempt will be lost. Tactical checkpoints are separate. Tactics can request saves or loads during play. Its successful saves have a five-minute cooldown and do not write a player context. Your explicit restart takes precedence over a tactical load. If loading is already under way, Interaction checks the result first.
 
 Open **Save management → Refresh saves** to inspect the list and select a context for details. The list shows up to 200 entries. The StarCraft `.sng` holds the game state. The AI context holds information about that game. If a recent automatic context is available, verify the mission and Player ID, choose the matching `.sng` in the target list and click **Bind to selected save**. Confirm only if you want to replace any existing context for that save. **Delete selected context** removes just the AI context. Neither action changes the `.sng`. Use chat to load the game.
 
@@ -104,7 +104,7 @@ Open **Save management → Refresh saves** to inspect the list and select a cont
 - **Communication log** shows messages between roles. Newest messages appear first. The first page updates automatically while you stay at the top with no text selected. If you are reading older entries, a notice lets you refresh to return to the latest messages. Each page holds up to 32 entries. A long message can continue on the next page. The log resets for a new mission.
 - **Learning** shows learned game objects. Click **Refresh learned objects** and select an item for details. A stable single selection for two continuous seconds lets the AI learn available facts about a unit or building.
 - **Role experience** lets you select a role and **All notes**, **Global** or **Current mission**. Refresh and page through its notes. Each role searches its own notebook. Host runs multilingual semantic retrieval locally and can fall back to keywords. To recall a story passage, ask Interaction for the speaker and mission. This retrieval does not make the AI session offline.
-- **Mission review** starts after confirmed victory or defeat. Each role reviews its own experience. After victory, wait for all three roles and their writes to finish. There is no fixed review deadline. When invited, click **Next mission** or ask again in chat. Early requests are not replayed. After defeat, Tactics can choose a save or a fresh attempt while Interaction handles the menus. **Stop now** remains available.
+- **Mission review** starts after confirmed victory or defeat. Each role reviews its own experience. After victory, wait for all three roles and their writes to finish. There is no fixed review deadline. When invited, click **Next mission** or ask again in chat. Early requests are not replayed. After defeat, Tactics can choose a save or a fresh attempt while Interaction handles the menus. **Stop now** remains available. If the defeat dialog disappears before Interaction clicks OK, recovery can stall on the score screen. Check whether the requested save actually loaded.
 
 ### 8. Settings, voice and history
 
@@ -192,13 +192,13 @@ Open **Save management → Refresh saves** to inspect the list and select a cont
 
 > 简报是怎么说任务目标的？只回答问题，保持当前计划。
 
-日常聊天留在交流组。要转达给别人、改变目标、指定角色或工具时，请明确说出来。只要求查看画面时，AI 只应观察。需要操作时另外说明。指令进入队列后仍可能失败，请看交流页的结果和游戏画面。
+日常聊天留在交流组。要转达给别人、改变目标、指定角色或工具时，请明确说出来。只要求查看画面时，AI 只应观察。需要操作时另外说明。指令进入队列后仍可能失败，请看交流页的结果和游戏画面。 例如，你可以请交流组代问操作组为什么撤退。战术组负责转回答复，询问本身不改变当前指令。
 
 **交流页的系统提示。** 交流页会提示哪个角色触发了 HTTP 429。同一请求只提示一次，重试次数和持续时间仍显示在标签页上方。每条回复完成后，如果换行数大于非空白正文字符数，交流页会提示角色和两项计数。字面量 `\n` 也算一次换行。
 
 **自己操作菜单。** 当**人工接管(局外)** 可用时，点击并等到确认，再在游戏电脑上操作。完成后点**结束接管并同步**。交流组会重新查看画面，等你下一条指令。局内通过聊天指挥，把游戏键鼠留给 AI。
 
-**AI 能看到什么？** 战争迷雾仍然有效。敌方最后一次出现的位置可能已经过时。操作组能看到全图己方单位的名称和位置，也能给已经选中的屏外单位下令。精确的当前生命、护盾和能量取决于真实选中状态和面板显示。只看小地图色块无法确定单位身份。想了解最新情况，可以问它何时看到了什么。
+**AI 能看到什么？** 战争迷雾仍然有效。敌方最后一次出现的位置可能已经过时。操作组能看到全图己方单位的名称和位置，也能给已经选中的屏外单位下令。精确的当前生命、护盾和能量取决于真实选中状态和面板显示。只看小地图色块无法确定单位身份。想了解最新情况，可以问它何时看到了什么。 操作组主动查询小地图时也能查看当前游戏主画面。战术组查询时只收到小地图，不附主画面。
 
 ### 5. 暂停、继续和结束会话
 
@@ -214,9 +214,9 @@ Open **Save management → Refresh saves** to inspect the list and select a cont
 
 ### 6. 存档、续玩和重开
 
-- **存档后暂停。** 发送“保存为 base01，保存后保持暂停”。分别确认游戏存档和上下文保存结果。没有要求继续暂停时，存档后通常会恢复游玩。
+- **存档后暂停。** 发送“保存为 base01，保存后保持暂停”。分别确认游戏存档和上下文保存结果。没有要求继续暂停时，存档后通常会恢复游玩。 如果原存档窗口仍开着，Host 会核对文件。只有首次点击已确认、存档名一致、保存按钮可用且文件未变化时，交流组才可再点一次保存。
 - **以后继续。** 角色创建后发送“读取玩家 Alex 的 base01 存档，继续游玩”。换成自己的 Player ID 和存档名。在主菜单或局内都可以要求读档。匹配的上下文能恢复任务简报、近期对话等信息。若没有上下文，可请 AI 查看 Mission Objectives，并告诉它原来的计划。
-- **从头重开。** 发送“本关从头重开，不要读档”。本次尝试中没有保存的进度会丢失。战术组还可以自行申请战术存读档。战术存档成功后有五分钟冷却，不会写入玩家存档上下文。
+- **从头重开。** 发送“本关从头重开，不要读档”。本次尝试中没有保存的进度会丢失。战术组还可以自行申请战术存读档。战术存档成功后有五分钟冷却，不会写入玩家存档上下文。 你明确要求从头重开时，优先执行你的决定。若战术读档已经开始，交流组会先核实读档结果。
 
 在**存档管理 → 刷新存档列表**中选择一条上下文查看详情。列表最多显示 200 条。游戏进度保存在星际的 `.sng` 文件里。AI 上下文记录与这局游戏有关的信息。如果有最近结束对局的自动上下文，先核对关卡和 Player ID，在目标列表选中对应的 `.sng`，点**绑定到所选存档**。确认绑定会覆盖目标已有的上下文。**删除选中上下文**只删除 AI 上下文。两种操作都不会修改 `.sng`。要真正读档，请在交流页下令。
 
@@ -225,7 +225,7 @@ Open **Save management → Refresh saves** to inspect the list and select a cont
 - **交流记录**显示角色之间的消息。最新消息在上方。停留在首页顶部且未选中文字时会自动更新。浏览旧消息时会提示有更新，点刷新即可回到最新消息。每页最多 32 条，超长消息可以翻页接着看。开始新关时重置。
 - **学习资料**显示已学习的游戏对象。点**刷新已学习对象**，再选中一项查看详情。持续单选一个单位或建筑并保持面板稳定两秒，AI 就能学习可获取的资料。
 - **角色经验**先选角色，再选**全部笔记**、**全局通用**或**本关临时**，刷新后翻页查看。各角色只检索自己的笔记。Host 在本地做多语种语义检索，模型未就绪时可用关键词查询。想回顾某段剧情，可以告诉交流组关卡和说话人，请它查找原文。AI 会话本身仍需联网。
-- **终局复盘**在确认胜利或失败后开始。三个角色各自回顾经验。胜利后等三组完成复盘和经验写入，复盘没有固定总时限。收到提示后点**进入下一关**，也可以重新在交流页发令。提前提出的请求不会自动重放。失败后战术组可以决定读档或从头打，由交流组操作菜单。期间仍可点**立即停止**。
+- **终局复盘**在确认胜利或失败后开始。三个角色各自回顾经验。胜利后等三组完成复盘和经验写入，复盘没有固定总时限。收到提示后点**进入下一关**，也可以重新在交流页发令。提前提出的请求不会自动重放。失败后战术组可以决定读档或从头打，由交流组操作菜单。期间仍可点**立即停止**。 如果失败弹框在交流组点击前消失，恢复可能停在计分板。请核对指定存档是否实际载入。
 
 ### 8. 设置、语音和历史记录
 
@@ -313,13 +313,13 @@ Open **Save management → Refresh saves** to inspect the list and select a cont
 
 > 簡報是怎麼說任務目標的？只回答問題，保持目前計畫。
 
-日常聊天留在交流組。要轉達給別人、改變目標、指定角色或工具時，請明確說出來。只要求查看畫面時，AI 只應觀察。需要操作時另外說明。指令進入佇列後仍可能失敗，請看交流分頁的結果和遊戲畫面。
+日常聊天留在交流組。要轉達給別人、改變目標、指定角色或工具時，請明確說出來。只要求查看畫面時，AI 只應觀察。需要操作時另外說明。指令進入佇列後仍可能失敗，請看交流分頁的結果和遊戲畫面。 例如，你可以請交流組代問操作組為什麼撤退。戰術組負責轉達答覆，詢問本身不改變目前指令。
 
 **交流分頁的系統提示。** 交流分頁會提示哪個角色觸發了 HTTP 429。同一請求只提示一次，重試次數和持續時間仍顯示在分頁上方。每則回覆完成後，如果換行數大於非空白正文字元數，交流分頁會提示角色和兩項計數。字面值 `\n` 也算一次換行。
 
 **自己操作選單。** 當**人工接管(局外)** 可用時，按一下並等到確認，再在遊戲電腦上操作。完成後按**結束接管并同步**。交流組會重新查看畫面，等你下一條指令。局內透過聊天指揮，把遊戲的鍵盤和滑鼠留給 AI。
 
-**AI 能看到什麼？** 戰爭迷霧仍然有效。敵方最後一次出現的位置可能已經過時。操作組能看到全圖己方單位的名稱和位置，也能給已選取但移出畫面的單位下令。能否看到目前精確的生命、護盾與能量值，取決於實際選取狀態和面板顯示。只看小地圖色塊無法確定單位身分。想了解最新情況，可以問它何時看到了什麼。
+**AI 能看到什麼？** 戰爭迷霧仍然有效。敵方最後一次出現的位置可能已經過時。操作組能看到全圖己方單位的名稱和位置，也能給已選取但移出畫面的單位下令。能否看到目前精確的生命、護盾與能量值，取決於實際選取狀態和面板顯示。只看小地圖色塊無法確定單位身分。想了解最新情況，可以問它何時看到了什麼。 操作組主動查詢小地圖時也能查看目前的遊戲主畫面。戰術組查詢時只收到小地圖，不附主畫面。
 
 ### 5. 暫停、繼續和結束工作階段
 
@@ -335,9 +335,9 @@ Open **Save management → Refresh saves** to inspect the list and select a cont
 
 ### 6. 存檔、續玩和重開
 
-- **存檔後暫停。** 傳送「儲存為 base01，儲存後保持暫停」。分別確認遊戲存檔和上下文儲存結果。沒有要求繼續暫停時，存檔後通常會恢復遊玩。
+- **存檔後暫停。** 傳送「儲存為 base01，儲存後保持暫停」。分別確認遊戲存檔和上下文儲存結果。沒有要求繼續暫停時，存檔後通常會恢復遊玩。 如果原存檔視窗仍開著，Host 會核對檔案。只有首次點擊已確認、存檔名稱相符、儲存按鈕可用且檔案未變動時，交流組才可再點一次儲存。
 - **以後繼續。** 角色建立後傳送「讀取玩家 Alex 的 base01 存檔，繼續遊玩」。換成自己的 Player ID 和存檔名。在主選單或局內都可以要求讀檔。相符的上下文能恢復任務簡報、近期對話等資訊。若沒有上下文，可請 AI 查看 Mission Objectives，並告訴它原來的計畫。
-- **從頭重開。** 傳送「本關從頭重開，不要讀檔」。本次嘗試中沒有儲存的進度會丟失。戰術組還可以自行申請戰術存讀檔。戰術存檔成功後有五分鐘冷卻，不會寫入玩家存檔上下文。
+- **從頭重開。** 傳送「本關從頭重開，不要讀檔」。本次嘗試中沒有儲存的進度會丟失。戰術組還可以自行申請戰術存讀檔。戰術存檔成功後有五分鐘冷卻，不會寫入玩家存檔上下文。 你明確要求從頭重開時，優先執行你的決定。若戰術讀檔已經開始，交流組會先核實讀檔結果。
 
 在**存檔管理 → 刷新存檔列表**中選擇一條上下文查看詳情。清單最多顯示 200 筆。遊戲進度儲存在《星海爭霸》的 `.sng` 檔案裡。AI 上下文記錄與這局遊戲有關的資訊。如果有最近結束對局的自動上下文，先核對關卡和 Player ID，在目標列表選中對應的 `.sng`，按**綁定到所選存檔**。確認綁定會覆蓋目標已有的上下文。**刪除選中上下文**只刪除 AI 上下文。兩種操作都不會修改 `.sng`。要真正讀檔，請在交流分頁下令。
 
@@ -346,7 +346,7 @@ Open **Save management → Refresh saves** to inspect the list and select a cont
 - **交流記錄**顯示角色之間的訊息。最新訊息在上方。停留在首頁頂端且未選取文字時會自動更新。瀏覽舊訊息時會提示有更新，按重新整理即可回到最新訊息。每頁最多 32 條，超長訊息可翻頁繼續閱讀。開始新關時重設。
 - **學習資料**顯示已學習的遊戲對象。按**刷新已學習對象**，再選中一項查看詳情。持續單選一個單位或建築並保持面板穩定兩秒，AI 就能學習可獲取的資料。
 - **角色經驗**先選角色，再選**全部筆記**、**全局通用**或**本關臨時**，重新整理後翻頁查看。各角色只檢索自己的筆記。Host 在本機進行多語言語義檢索，模型未就緒時可用關鍵字查詢。想回顧某段劇情，可以告訴交流組關卡和說話人，請它查找原文。AI 工作階段本身仍需連網。
-- **終局復盤**在確認勝利或失敗後開始。三個角色各自回顧經驗。勝利後等三組完成復盤和經驗寫入，復盤沒有固定總時限。收到提示後按**進入下一關**，也可以重新在交流分頁發令。提前提出的請求不會自動重放。失敗後戰術組可以決定讀檔或從頭打，由交流組操作選單。期間仍可按**立即停止**。
+- **終局復盤**在確認勝利或失敗後開始。三個角色各自回顧經驗。勝利後等三組完成復盤和經驗寫入，復盤沒有固定總時限。收到提示後按**進入下一關**，也可以重新在交流分頁發令。提前提出的請求不會自動重放。失敗後戰術組可以決定讀檔或從頭打，由交流組操作選單。期間仍可按**立即停止**。 如果失敗對話框在交流組點擊前消失，復原可能停在計分板。請確認指定的存檔是否已實際載入。
 
 ### 8. 設定、語音和歷史記錄
 

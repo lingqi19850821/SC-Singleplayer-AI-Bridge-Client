@@ -26,7 +26,7 @@ The [VirusTotal URL report](https://www.virustotal.com/gui/url/f9db17a48b20d8b35
 
 Suppose your army has just moved out when a base comes under attack. Tactics might call off the advance. Operator can move the camera to the alert, send nearby units back and check whether they arrive. In Desktop’s **Communication log**, you can read the order Tactics sent to Operator.
 
-- **Talk to the team.** Ask “What was our objective?” for a reminder. To change priorities, say “Tell Tactics to defend the base first.” Ordinary conversation stays with Interaction.
+- **Talk to the team.** Ask “What was our objective?” for a reminder. To change priorities, say “Tell Tactics to defend the base first.” Ordinary conversation stays with Interaction. To ask about a decision without changing the plan, try “Ask Operator why it pulled back. Keep the current orders.” Interaction gets the answer through Tactics.
 - **What the AI can see.** An alert can mark the site of an attack while the attacker stays hidden in the fog of war. Operator can see the names and positions of your own units across the map and issue orders to selected units off screen.
 - **Learn from the game.** When the AI selects one unit and its panel stays stable for two seconds, it can learn the visible attributes. Learning abilities requires the normal command card of one of your own units. Once victory or defeat is confirmed, each agent reviews the mission and can keep its own notes for future games.
 - **Resume a saved mission.** Ask Interaction to save or load a game. When a save has matching AI context, the team can also recover the briefing and recent conversation.
@@ -131,7 +131,7 @@ To pause, ask Interaction to open the game menu. Wait for the menu to appear and
 
 比如，部队刚出发，基地就传来遇袭警报。战术组可能决定暂缓进攻，操作组随即把镜头移到警报位置，调附近的部队回防，再确认援军是否抵达。你可以在 Desktop 的「交流记录」里查看战术组发给操作组的回防指令。
 
-- **用自然语言参与。** 想回顾简报，可以问「这关的任务目标是什么？」想改变优先级，可以说「请转告战术组，先守住基地」。日常对话只留在交流组。
+- **用自然语言参与。** 想回顾简报，可以问「这关的任务目标是什么？」想改变优先级，可以说「请转告战术组，先守住基地」。日常对话只留在交流组。 想了解某个决定，可以说「帮我问一下操作组为什么撤退，只问原因，原计划照常执行」。交流组会通过战术组代问。
 - **AI 能看到什么？** 警报能指出哪里遇袭，攻击者仍可能藏在战争迷雾中。操作组能查看全图己方单位的名称和位置，也能给已经选中的屏外单位下令。
 - **从观察和复盘中学习。** AI 单独选中一个单位，等面板稳定两秒，就能学习可见属性。学习单位能力还需要看到己方单位的常规命令卡。确认胜负后，三个角色分别复盘，可以把各自的经验记下来，供以后对局查阅。
 - **存档续玩。** 你可以请交流组存档或读档。如果存档有匹配的 AI 上下文，读档时还能恢复任务简报和近期对话。
@@ -234,7 +234,7 @@ Desktop  ←── 局域网配对 ──→  Host  ←──→  Codex（三个
 
 例如，部隊剛出發，基地就傳來遇襲警報。戰術組可能決定暫緩進攻，操作組隨即把鏡頭移到警報位置，調附近的部隊回防，再確認援軍是否抵達。你可以在 Desktop 的「交流記錄」裡查看戰術組發給操作組的回防指令。
 
-- **用自然語言參與。** 想回顧簡報，可以問「這關的任務目標是什麼？」想調整優先順序，可以說「請轉告戰術組，先守住基地」。日常對話只留在交流組。
+- **用自然語言參與。** 想回顧簡報，可以問「這關的任務目標是什麼？」想調整優先順序，可以說「請轉告戰術組，先守住基地」。日常對話只留在交流組。 想了解某個決定，可以說「幫我問一下操作組為什麼撤退，只問原因，照原計畫執行」。交流組會透過戰術組代問。
 - **AI 能看到什麼？** 警報能指出哪裡遇襲，攻擊者仍可能藏在戰爭迷霧中。操作組能查看全圖己方單位的名稱和位置，也能對已選取但移出畫面的單位下令。
 - **從觀察與戰後檢討中學習。** AI 單獨選取一個單位，等面板穩定兩秒，就能學習可見屬性。學習單位能力還需要看到己方單位的一般指令卡。確認勝負後，三個角色分別回顧這場對局，可以把各自的經驗記下來，供日後查閱。
 - **存檔續玩。** 你可以請交流組存檔或讀檔。如果存檔有相符的 AI 上下文，讀檔時也能還原任務簡報和近期對話。

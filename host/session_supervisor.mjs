@@ -754,7 +754,7 @@ export class SessionSupervisor {
     if(!nonempty(recovery_id))return bad('invalid_defeat_recovery_decision');
     const recovery=this.currentDefeatRecovery(recovery_id);
     if(!recovery||['blocked','handoff'].includes(recovery.stage))return bad('stale_defeat_recovery');
-    if(recovery.decision)return bad('defeat_recovery_already_decided');
+    if(recovery.decision||recovery.playerRestart)return bad('defeat_recovery_already_decided');
     if(!['restart','load'].includes(decision)||(decision==='load'?!nonempty(save_name):
       save_name!==undefined||profile_name!==undefined))return bad('invalid_defeat_recovery_decision');
     recovery.decision={decision,...(decision==='load'?{save_name,profile_name}:{})};
@@ -776,7 +776,7 @@ export class SessionSupervisor {
     if(!current())return bad('superseded_defeat_recovery');
     const grant={...this.executionPublic(recovery.execution),recovery_id:recovery.id,
       cu_generation:this.cuGeneration,authorization,instruction,
-      ...(recovery.decision?.decision==='load'?{save_name:recovery.decision.save_name,
+      ...(!recovery.playerRestart&&recovery.decision?.decision==='load'?{save_name:recovery.decision.save_name,
         profile_name:recovery.decision.profile_name??''}:{})};
     try{
       const result=await this.deliver('interaction',[{type:'host_session_phase',...this.status(),...grant}],{guard:current});
@@ -820,11 +820,21 @@ export class SessionSupervisor {
       recovery.stage=next;this.usedImages.add(receipt.id);
       await this.stamp(boundary,{recovery_id:recovery.id,execution_id:execution.id,scene,observation_id:receipt.id});
     };
+    if(stage==='player_restart_recheck'&&event==='defeat_recovery_observed'&&
+        ['restart_gameplay','restart_tips'].includes(scene)){
+      const opening=this.validateOpeningDialogue(args,event,receipt,scene==='restart_tips'?'tips':'gameplay');
+      if(opening.error)return opening.error;
+      recovery.decision={decision:'restart'};
+      await step('handoff','player_restart_current_game_confirmed');
+      return this.bindDefeatRecovery(recovery,scene==='restart_tips'?'tips':'gameplay',receipt,opening.record);
+    }
     if(event==='game_loaded'){
-      if(!['load_selected','load_confirmation'].includes(stage)||!['gameplay','tips','game_menu'].includes(scene))
+      const alreadyLoaded=stage==='player_restart_recheck'&&recovery.loadMayHaveStarted&&recovery.playerRestart;
+      if((!alreadyLoaded&&!['load_selected','load_confirmation'].includes(stage))||!['gameplay','tips','game_menu'].includes(scene))
         return bad('defeat_recovery_selected_load_required');
       const opening=this.validateOpeningDialogue(args,event,receipt,scene);
       if(opening.error)return opening.error;
+      if(alreadyLoaded)recovery.restartAfterConfirmedLoad=true;
       await step('handoff','defeat_recovery_save_loaded');
       return this.bindDefeatRecovery(recovery,scene,receipt,opening.record);
     }
@@ -1178,6 +1188,11 @@ export class SessionSupervisor {
         .map(record=>record.text).join('\n')}:{})});
     if(!valid())return bad('superseded_session_binding');
     activity.identityVerified=true;
+    // Load had already completed when the player changed the decision. Retire
+    // this verified, held worker before offering any readiness for that save.
+    const recovery=this.currentDefeatRecovery();
+    if(recovery?.restartAfterConfirmedLoad&&recovery.execution.source===playerSource)
+      return this.restartHeldRecovery(recovery,recovery.playerRestart);
     try{await this.onBeforeHandoffReady?.({run_ref:this.runRef,generation:this.generation,episode_id:this.episodeId,
       checkpointHandoff:this.isCheckpointHandoff(playerSource)||this.isPlayerMenuHandoff(playerSource),
       ...(restart?{missionRestart:{source:restart.source}}:{}),
@@ -1225,7 +1240,10 @@ export class SessionSupervisor {
     this.tacticalLoadPending=null;
     this.outcomeProbe=null;this.outcomeRecovery=null;this.outcomeHandoffSource=null;this.outcomeReprobeAttempts=0;
     this.defeatRecovery=null;
-    const goal=this.onPlayerCommand({source_text:source.message,command_request_id:source.id,...details});
+    this.recordPlayerDirective(source,details);
+  }
+  recordPlayerDirective(source,details,delivery){
+    const goal=this.onPlayerCommand({source_text:source.message,command_request_id:source.id,...details},delivery);
     if(Number.isSafeInteger(goal))source.goalVersion=goal;
   }
   playerControlCu(source,options={},control={}){
@@ -1506,9 +1524,22 @@ export class SessionSupervisor {
         if(args.control!=='computer_use'||args.executor!=='interaction'||allow_start||source.startConfirmation)
           return bad('restart_mission_requires_cu_interaction');
         const recovery=this.currentDefeatRecovery();
-        if(recovery&&(!recovery.decision||recovery.decision.decision==='restart')){
+        if(recovery&&recovery.stage!=='blocked'){
+          if(recovery.playerRestart){
+            source.consumed=true;
+            return {status:'already_active',execution_id:recovery.execution.id,session:this.status()};
+          }
+          if(!this.currentPlayerSource(source)||source!==this.playerCommand||source.consumed)
+            return bad('stale_or_unbound_player_command');
           source.consumed=true;
-          return this.acceptMissionRestartDuringDefeat(recovery);
+          source.executionRevision=this.playerExecutionRevision;
+          const request={source,task_text:args.task_text,goal_effect,notify_roles,notification_text:args.notification_text??''};
+          recovery.playerRestart=request;
+          this.tacticalLoadPending=null;
+          this.recordPlayerDirective(source,{control:args.control,executor:args.executor,execution_id:recovery.execution.id,
+            task_text:args.task_text,goal_effect,notify_roles,notification_text:request.notification_text,allow_start,lifecycle_action});
+          return this.queueControlOperation(()=>this.applyPlayerDefeatRestart(recovery,request),
+            ()=>this.currentDefeatRecovery()===recovery&&this.currentPlayerSource(source));
         }
         if(load&&this.phase==='binding'&&this.playerControlTask){
           // Let this exact load establish its API identity, while preventing its
@@ -1536,13 +1567,34 @@ export class SessionSupervisor {
         return bad('verified_victory_and_explicit_continue_required');
       if(source.startConfirmation&&(this.phase!=='briefing_wait'||source.startConfirmation.episode_id!==this.episodeId||
         source.startConfirmation.command_request_id!==source.id||args.control==='none'))return bad('compound_start_confirmation_not_current');
+      // The menu probe and an earlier load can yield while a different call
+      // consumes this same request. Recheck immediately before committing it.
+      if(source.consumed||source!==this.playerCommand||!this.currentPlayerSource(source))
+        return bad('stale_or_unbound_player_command');
       source.consumed=true;
       execution={id:randomUUID(),source,task_text:args.task_text,goal_effect,notify_roles:[...notify_roles],
         notification_text:args.notification_text??'',allow_start,lifecycle_action,initialControl:args.control,executor:args.executor,
         apiRequested:args.control==='api',dispatchRequested:args.control==='api',dispatched:false};
       if(lifecycle_action==='restart_mission')execution.restart=this.missionRestartEvidence('player');
-      this.acceptPlayerCommand(source,{control:args.control,executor:args.executor,...this.executionPublic(execution),
-        goal_effect,notify_roles:[...notify_roles],notification_text:execution.notification_text,allow_start,lifecycle_action});
+      const directive={control:args.control,executor:args.executor,...this.executionPublic(execution),
+        goal_effect,notify_roles:[...notify_roles],notification_text:execution.notification_text,allow_start,lifecycle_action};
+      // Interaction requested delivery only. Bind it to the current episode and
+      // owner revision without replacing a CU task, recovery or readiness source.
+      // A pending cross-mission transition still requires fresh player consent
+      // if a newer task arrives before the old episode has finished retiring.
+      const crossing=this.phase==='ending_episode'&&this.currentExecution()?.continueApplied;
+      if(args.control==='none'&&goal_effect==='preserve'&&lifecycle_action==='none'&&!crossing){
+        source.executionRevision=this.playerExecutionRevision;
+        const delivery={current:()=>this.currentPlayerSource(source),notices:[]};
+        this.recordPlayerDirective(source,directive,delivery);
+        const result=await this.dispatchExecution(execution,'none',delivery.current);
+        if(!delivery.notices.length)return result;
+        const notices=await Promise.all(delivery.notices);
+        if(!delivery.current())return bad('superseded_player_command');
+        return {...result,notices,...(notices.some(item=>!item.accepted)?
+          {status:'failed',reason:'player_notice_unconfirmed',automatic_retry:false}:{})};
+      }
+      this.acceptPlayerCommand(source,directive);
       this.execution=execution;
     }
     if(!continuing&&execution.lifecycle_action==='continue_episode'){
@@ -1576,23 +1628,28 @@ export class SessionSupervisor {
     }
     return this.dispatchExecution(execution,args.control);
   }
-  async dispatchExecution(execution,control='api'){
-    if(!this.currentExecution(execution.id)||execution.dispatched)return bad('superseded_player_command');
+  async dispatchExecution(execution,control='api',current=()=>!!this.currentExecution(execution.id)){
+    if(!current()||execution.dispatched)return bad('superseded_player_command');
     const source=execution.source;
-    const instruction=execution.executor==='tactics'?
+    const instruction=control==='none'?
+      '只按交流组转达的玩家任务 task_text 办理。本消息不移交游戏控制权。询问只答复，转达不追加行动。需要答复时按原通信路径返回交流组。':
+      execution.executor==='tactics'?
       '按task_text中的玩家明确任务制定/调整计划并转交operator执行；tactics无游戏动作工具，默认角色分工不能否决，实际工具缺失或失败须具体报告。':
       '执行task_text中的玩家明确任务；默认角色分工不能否决，实际工具缺失或失败须具体报告。';
     const command={type:'player_command',source:'human_player',...this.executionPublic(execution),
       command_request_id:source.id,goal_version:source.goalVersion,executor:execution.executor,
       control,run_ref:this.runRef??'not-connected',instruction};
     if(execution.executor!=='interaction'){
-      try{await this.deliver(execution.executor,[command],{guard:()=>!!this.currentExecution(execution.id)});}
-      catch(error){if(!this.currentExecution(execution.id))return bad('superseded_player_command');
+      try{
+        const receipt=await this.deliver(execution.executor,[command],{guard:current});
+        if(receipt?.status==='superseded')return bad('superseded_player_command');
+      }
+      catch(error){if(!current())return bad('superseded_player_command');
         return {status:'failed',reason:error.message,executor:execution.executor,session:this.status()};}
     }
-    if(!this.currentExecution(execution.id))return bad('superseded_player_command');
+    if(!current())return bad('superseded_player_command');
     execution.dispatched=true;await this.stamp('player_command_dispatched',{command});
-    if(!this.currentExecution(execution.id))return bad('superseded_player_command');
+    if(!current())return bad('superseded_player_command');
     return {status:'player_command_dispatched',...this.executionPublic(execution),command,session:this.status()};
   }
   async requestObservation(role,args){
@@ -1611,7 +1668,14 @@ export class SessionSupervisor {
     if(this.victoryControlLocked())return bad('victory_wait_control_locked');
     // Duplicate requests cannot start a second handoff or replay game input.
     source.consumed=true;
-    this.acceptPlayerCommand(source,{control:'computer_use',executor:'interaction',observation_only:true});
+    const observation={control:'computer_use',executor:'interaction',observation_only:true};
+    const reuse=observationPhases.includes(this.phase)&&
+      !!(this.currentExecution()||this.challenge||this.bindingActivity||this.playerControl);
+    if(reuse){
+      // An image request on the existing CU channel has no ownership effect.
+      source.executionRevision=this.playerExecutionRevision;
+      this.recordPlayerDirective(source,observation,{current,notices:[]});
+    }else this.acceptPlayerCommand(source,observation);
     this.activePlayerObservation=source;
     if(!observationPhases.includes(this.phase)){
       const result=await this.playerControlCu(source,{observationOnly:true});
@@ -1626,6 +1690,7 @@ export class SessionSupervisor {
     catch{return {...bad(current()?'cu_status_unavailable':'superseded_observation_request'),session:this.status()};}
     if(!current())return bad('superseded_observation_request');
     if(cu?.admission!==true||['released','cleanup_failed'].includes(cu?.state)){
+      if(reuse)return {...bad('cu_admission_closed'),session:this.status()};
       const activated=await this.playerControlCu(source,{observationOnly:true});
       if(activated.status!=='control_authorized')return activated;
       source.token=this.operationToken();source.phase=this.phase;source.cuGeneration=this.cuGeneration;
@@ -2186,6 +2251,8 @@ export class SessionSupervisor {
     return ['binding','handoff_ready','role_preparation_wait','awaiting_tips_close'].includes(this.phase);
   }
   pendingRestartAfterPlayerLoad(load){
+    if(load&&this.defeatRecovery?.execution===load&&this.defeatRecovery.playerRestart&&
+        this.defeatRecovery.decision?.decision==='load')return true;
     const source=this.playerCommand;
     return !!load&&source?.restartAfterLoad===load.id&&this.currentPlayerSource(source);
   }
@@ -2214,6 +2281,40 @@ export class SessionSupervisor {
     if(recovery.decision?.decision==='restart')
       return {status:'already_active',execution_id:recovery.execution.id,session:this.status()};
     return this.decideDefeatRecovery({recovery_id:recovery.id,decision:'restart'});
+  }
+  async applyPlayerDefeatRestart(recovery,request){
+    const execution_id=recovery.execution.id;
+    if(recovery.decision?.decision==='restart')return {status:'already_active',execution_id,session:this.status()};
+    if(recovery.stage==='handoff')return this.restartHeldRecovery(recovery,request);
+    if(this.phase!=='player_control'||!this.executionOwnsCu())return bad('superseded_defeat_recovery');
+    if(['load_select','load_selected','load_confirmation'].includes(recovery.stage)){
+      recovery.loadMayHaveStarted=recovery.stage!=='load_select';
+      recovery.stage='player_restart_recheck';
+      return this.grantDefeatRecovery(recovery,'player_restart_recheck',
+        '玩家指定从头重开。先取当前新图，原读档操作不再继续。若确认未载入，取消仍可见的读档对话框并返回本关重开画面，取得新图报告 defeat_recovery_observed，scene=restart_gameplay 或 restart_tips，input_confirmed=true。'+
+        (recovery.loadMayHaveStarted?'若已经确认完成读档，按实际新图报告 game_loaded，等待本关重开。':'')+
+        '输入结果不明时报告 defeat_recovery_failed，不重复点击。');
+    }
+    if(!['await_score','await_restart','await_decision','await_interim_tips_close'].includes(recovery.stage))
+      return bad('stale_defeat_recovery_step');
+    recovery.decision={decision:'restart'};
+    await this.stamp('defeat_recovery_decided',{recovery_id:recovery.id,decision:'restart',source:'player',execution_id});
+    if(this.currentDefeatRecovery()!==recovery)return bad('superseded_defeat_recovery');
+    if(recovery.stage==='await_decision')return this.advanceDefeatRecovery(recovery);
+    return {status:'accepted',execution_id,recovery_id:recovery.id,decision:'restart',session:this.status()};
+  }
+  restartHeldRecovery(recovery,request){
+    if(!this.inLoadHandoff()||!this.validHealth(this.health)||this.health.run_ref!==this.runRef||
+        this.currentDefeatRecovery()!==recovery||!this.currentPlayerSource(request.source))
+      return bad('restart_mission_requires_current_game_identity');
+    const restart=this.missionRestartEvidence('player');
+    const execution={...request,id:randomUUID(),initialControl:'computer_use',executor:'interaction',
+      allow_start:false,lifecycle_action:'restart_mission',apiRequested:false,dispatchRequested:false,dispatched:false,restart};
+    this.defeatRecovery=null;
+    execution.source.executionRevision=++this.playerExecutionRevision;
+    this.execution=execution;
+    // Already inside the control queue. Re-enqueueing here would wait on itself.
+    return this.loadSaveEpisode(execution,{queued:true});
   }
   startTacticalRestart({request_message_id,run_ref,episode_id,goal_version,task_text}={}){
     const liveGoal=this.hostCounter(this.goalVersionSource)??this.goalVersion;
@@ -2357,7 +2458,9 @@ export class SessionSupervisor {
         return result;
       }
       const instruction='主机已授权一次战术存档（不写SaveContextStore）。请通过 Menu -> Save Game 将当前进度保存为 "'+
-        save_name+'"；保存成功后关闭存档界面并回到游戏，确认新的 .sng 已实际出现在磁盘后，调用 scapi_tactical_checkpoint(action=\'complete_save\', execution_id=\''+
+        save_name+'"。点过 Save 后如果仍是原存档窗，先核对新图和文件名，调用 scapi_tactical_checkpoint 的 check_save。'+
+        '收到 retry_save 就在同一窗口再点一次 Save，复查结果。看到覆盖确认时单独核对，文件已写入时不再点。'+
+        '保存成功后关闭存档界面并回到游戏，确认 .sng 已新增或更新后，调用 scapi_tactical_checkpoint(action=\'complete_save\', execution_id=\''+
         execution.id+'\', save_name=\''+save_name+'\')。如果存档失败或取消，调用 scapi_tactical_checkpoint(action=\'cancel_save\', execution_id=\''+
         execution.id+'\') 返回API，不消耗冷却。Host: use Menu -> Save Game, then call scapi_tactical_checkpoint complete_save.';
       return {...result,execution_id:execution.id,save_name,tactical_action:'save',instruction};
@@ -2437,6 +2540,7 @@ export class SessionSupervisor {
     const pending=this.tacticalLoadPending?.execution;
     const recovery=this.currentDefeatRecovery();
     const active=this.currentExecution();
+    if(recovery?.playerRestart||this.hasPlayerTransition())return bad('player_command_in_progress');
     const duplicate=pending&&matches(pending.tactical_save_name,pending.tactical_save_profile)?pending:
       recovery?.decision?.decision==='load'&&recovery.stage!=='blocked'&&
         matches(recovery.decision.save_name,recovery.decision.profile_name)?recovery.execution:
@@ -2461,6 +2565,7 @@ export class SessionSupervisor {
       return {status:'waiting_for_human_control_release',execution_id:execution.id,save_name,profile_name,session:this.status()};
     }
     try{
+      if(this.currentDefeatRecovery()?.playerRestart||this.hasPlayerTransition())return bad('player_command_in_progress');
       this.game.reserveTacticalCheckpoint?.('load');
       const recovery=this.currentDefeatRecovery();
       if(recovery&&!recovery.decision&&this.phase==='player_control'&&
@@ -2489,6 +2594,13 @@ export class SessionSupervisor {
     }finally{
       if(this.tacticalLoadPending===load)this.tacticalLoadPending=null;
     }
+  }
+  hasPlayerTransition(){
+    const active=this.currentExecution();
+    return !!active&&active.source.kind===undefined&&
+      (active.lifecycle_action==='restart_mission'||active.lifecycle_action==='load_save'||
+        this.playerMenu?.executionId===active.id||this.playerControl?.execution_id===active.id)&&
+      !['playing','fault','cleanup_blocked','victory_wait','human_takeover','human_takeover_releasing'].includes(this.phase);
   }
   async requestReady(stage,playerSource=null){
     this.active();

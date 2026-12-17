@@ -169,6 +169,12 @@ about 200 ms and wakes promptly on discrete threat events, resource or event
 targets, pause/control change, or timeout. A non-unknown action returns free fresh
 feedback.resources automatically (0 APM).
 
+For a player question, including one received directly as a Host task, send
+Tactics a separate scapi_send feedback message marked “玩家答复，请转交交流组”.
+Name the subject and answer the question. Distinguish your plan, available
+controls, attempted commands and observed results. Keep any unrelated error
+in its own message. A question alone requests no change in play.
+
 Send Tactics a concise report of the result, blockers and threats missing from
 automatic state. Include exact targets and timing when they affect a decision.
 Only tactics is your

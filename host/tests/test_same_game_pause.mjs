@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import {mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, rm, utimes, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setImmediate as settle} from 'node:timers/promises';
 import test from 'node:test';
+import {rolePrompt, roleTools} from '../protocol.mjs';
 import {ThreeRoleClient, SerializedTransport} from '../coordinator.mjs';
 
 const run = 'current:1';
@@ -170,7 +171,7 @@ async function fixture(t) {
     assert.equal(result.status, 'awaiting_role_readiness', JSON.stringify(result));
     return task;
   }
-  return {client, s, game, cu, trace, messages, actions, command, observe, ready, compact, action,
+  return {client, s, game, cu, profile, trace, messages, actions, command, observe, ready, compact, action,
     request, photo, open, pause, holdMenu, api, report, resume, tool};
 }
 
@@ -741,4 +742,210 @@ test('continuing from victory, even with a repeated run_ref, requires a fresh do
   const result = await h.observe({event: 'tips_dismissed', input_confirmed: true, ...h.photo()});
   assert.equal(result.status, 'playing', JSON.stringify(result));
   assert.equal((await h.action()).result.status, 'applied');
+});
+
+// Real tool dispatch and save directory. Only Interaction interprets the CU image.
+async function saveTask(t, tactical, {existing = false} = {}) {
+  const h = await fixture(t);
+  const name = 'ai_z4_push';
+  const path = join(h.profile, name + '.sng');
+  if (existing) await writeFile(path, 'old');
+  const call = (tool, args) => h.tool('interaction', tool, args);
+  const tool = tactical ? 'scapi_tactical_checkpoint' : 'scapi_save_context';
+  let task;
+  if (tactical) {
+    const route = await h.client.route('tactics', {to: 'interaction', kind: 'intent', text: 'Save ' + name,
+      checkpoint: {action: 'save', save_name: name, profile_name: 'Pilot'}});
+    task = await call(tool, {action: 'save', request_message_id: route.message_id, save_name: name, profile_name: 'Pilot'});
+    assert.equal(task.status, 'control_authorized', JSON.stringify(task));
+    assert.match(task.instruction, /check_save.*retry_save/);
+  } else task = await h.open('存档 ai_z4_push，保留暂停。');
+  const target = {save_name: name, profile_name: 'Pilot'};
+  const execution = {execution_id: task.execution_id};
+  const complete = () => call(tool, tactical ? {action: 'complete_save', ...execution, ...target}
+    : {action: 'record_save', ...target});
+  const list = () => call('scapi_save_context', {action: 'list_saves', profile_name: 'Pilot'});
+  let clicks = 0;
+  function clicked() {
+    h.photo();
+    h.cu.lastImageReceipt.confirmed_click_id = 'click-' + ++clicks;
+  }
+  const check = async (extra = {}) => {
+    const image = await h.observe({event: 'current_observation'});
+    return call(tool, {action: 'check_save', ...execution, ...target,
+      observation_id: image.observation?.id, scene: 'save_game', dialog_save_name: name, ...extra});
+  };
+  h.game.menu = true;
+  clicked();
+  return {...h, task, path, check, complete, list, clicked};
+}
+
+for (const tactical of [true, false]) {
+  const kind = tactical ? 'tactical' : 'player';
+  test(kind + ' Save still open, correct name, no write: retry once then finish without resetting the baseline', async t => {
+    const h = await saveTask(t, tactical);
+    assert.equal((await h.check()).next, 'retry_save');
+    h.clicked();
+    await writeFile(h.path, 'second click worked');
+    assert.equal((await h.list()).save_files.length, 1);
+    assert.equal((await h.check({scene: 'other'})).next, 'saved');
+    h.game.menu = !tactical;
+    const result = await h.complete();
+    if (tactical) {
+      assert.equal(result.save_confirmed, true, JSON.stringify(result));
+      assert.equal(h.s.checkTacticalSaveCooldown().ready, false);
+      assert.equal((await h.list()).context_bundles.total, 0);
+      await h.ready();
+      assert.equal(h.s.phase, 'playing');
+    } else {
+      assert.equal(result.status, 'recorded');
+      assert.equal(h.s.execution.savedGame, true);
+      assert.equal(h.s.phase, 'player_control');
+      assert.equal(h.game.menu, true);
+      assert.equal((await h.list()).context_bundles.total, 1);
+    }
+  });
+
+  test(kind + ' overwrite: unchanged target is not success; no extra Save on confirmation or after write', async t => {
+    const h = await saveTask(t, tactical, {existing: true});
+    assert.equal((await h.complete()).reason, 'save_file_not_updated');
+    assert.equal((await h.list()).context_bundles.total, 0);
+    assert.equal((await h.check({scene: 'overwrite_confirmation'})).next, 'verify_overwrite');
+    h.clicked();
+    await writeFile(h.path, 'overwritten');
+    assert.equal((await h.check()).next, 'saved');
+    await h.list();
+    if (tactical) assert.equal((await h.complete()).reason, 'save_menu_still_open');
+    h.game.menu = !tactical;
+    const result = await h.complete();
+    assert.equal(tactical ? result.save_confirmed : result.status, tactical ? true : 'recorded', JSON.stringify(result));
+  });
+
+  test(kind + ' first click and intervening list_saves preserve confirmation even without check_save', async t => {
+    const h = await saveTask(t, tactical);
+    await writeFile(h.path, 'first');
+    await h.list();
+    h.game.menu = !tactical;
+    const result = await h.complete();
+    assert.equal(tactical ? result.save_confirmed : result.status, tactical ? true : 'recorded', JSON.stringify(result));
+  });
+
+  test(kind + ' retry requires current click, matching scene/name and execution; no loop or Stop replay', async t => {
+    const h = await saveTask(t, tactical);
+    for (const invalid of [{observation_id: 'old'}, {execution_id: 'other'}, {scene: 'other'},
+      {dialog_save_name: 'different'}, {dialog_save_name: ''}]) {
+      assert.notEqual((await h.check(invalid)).next, 'retry_save');
+    }
+    const receipt = h.cu.lastImageReceipt;
+    delete receipt.confirmed_click_id;
+    assert.notEqual((await h.check()).next, 'retry_save');
+    h.clicked();
+    assert.equal((await h.check()).next, 'retry_save');
+    h.clicked();
+    assert.equal((await h.check()).next, 'stop_retry');
+    assert.equal(h.s.checkTacticalSaveCooldown().ready, true);
+    h.s.stop();
+    assert.equal((await h.check()).status, 'rejected');
+  });
+}
+
+test('Interaction receives save instructions and both check_save schemas with no new tools for other roles', () => {
+  const prompt = rolePrompt('interaction');
+  assert.match(prompt, /retry_save/);
+  assert.match(prompt, /overwrite_confirmation/);
+  for (const name of ['scapi_save_context', 'scapi_tactical_checkpoint']) {
+    const tool = roleTools('interaction').find(row => row.name === name);
+    const props = tool.inputSchema.properties;
+    assert.ok(props.action.enum.includes('check_save'));
+    for (const key of ['observation_id', 'dialog_save_name', 'execution_id', 'scene']) assert.ok(props[key]);
+    for (const role of ['tactics', 'operator']) assert.ok(!roleTools(role).some(row => row.name === name));
+  }
+});
+
+test('a save probe never retries on an unreadable directory, incomplete file or ambiguous player', async t => {
+  const h = await saveTask(t, false);
+  const saves = h.client.saveDir;
+  h.client.saveDir = join(saves, 'missing');
+  assert.equal((await h.check()).reason, 'save_scan_failed');
+  h.client.saveDir = saves;
+  await writeFile(h.path, '');
+  assert.equal((await h.check()).reason, 'save_file_incomplete');
+  await mkdir(join(saves, 'Second'));
+  await writeFile(join(saves, 'Second', 'ai_z4_push.sng'), 'another pilot');
+  assert.equal((await h.check({profile_name: undefined})).reason, 'ambiguous_save_profile');
+  await writeFile(h.path, 'ready');
+  assert.equal((await h.check()).next, 'saved');
+});
+
+test('pending save check cannot outlive its CU generation or a cancelled checkpoint', async t => {
+  const h = await saveTask(t, true);
+  const status = h.cu.status.bind(h.cu);
+  const check = () => h.tool('interaction', 'scapi_tactical_checkpoint', {action: 'check_save',
+    execution_id: h.task.execution_id, observation_id: h.cu.lastImageReceipt.id, scene: 'save_game',
+    save_name: 'ai_z4_push', dialog_save_name: 'ai_z4_push'});
+  h.cu.status = async () => {
+    const before = await status();
+    h.s.cuGeneration++;
+    return before;
+  };
+  assert.equal((await check()).reason, 'fresh_cu_image_required');
+  h.cu.status = status;
+  h.s.cuGeneration = h.cu.generation;
+  assert.equal((await h.check({save_name: 'other', dialog_save_name: 'other'})).reason, 'stale_or_unbound_save');
+  assert.equal((await h.check({profile_name: 'Other'})).reason, 'save_profile_mismatch');
+  h.game.menu = false;
+  const result = await h.tool('interaction', 'scapi_tactical_checkpoint', {
+    action: 'cancel_save', execution_id: h.task.execution_id});
+  assert.equal(result.status, 'awaiting_role_readiness');
+  assert.equal((await check()).reason, 'stale_or_unbound_save');
+  assert.equal(h.s.checkTacticalSaveCooldown().ready, true);
+  await h.ready();
+  assert.equal(h.s.phase, 'playing');
+});
+
+test('concurrent reports of the same ignored Save allow just one retry instruction', async t => {
+  const h = await saveTask(t, true);
+  const replies = await Promise.all([h.check(), h.check()]);
+  assert.deepEqual(replies.map(r => r.next).sort(), ['retry_save', 'stop_retry']);
+  assert.equal(h.s.phase, 'player_control');
+  assert.equal(h.cu.admission, true);
+});
+
+test('first save can create the missing save root, without guessing on an unreadable baseline', async t => {
+  const h = await fixture(t);
+  h.client.saveDir = join(h.client.saveDir, 'first use');
+  await h.open('存档 first，保持暂停。');
+  const profile = join(h.client.saveDir, 'Pilot');
+  await mkdir(profile, {recursive: true});
+  await writeFile(join(profile, 'first.sng'), 'first');
+  const result = await h.tool('interaction', 'scapi_save_context',
+    {action: 'record_save', profile_name: 'Pilot', save_name: 'first'});
+  assert.equal(result.status, 'recorded', JSON.stringify(result));
+});
+
+test('same-size overwrite and another profile listing do not mask the requested file', async t => {
+  const h = await saveTask(t, true, {existing: true});
+  await writeFile(h.path, 'new');
+  const stamp = new Date(Date.now() + 5000);
+  await utimes(h.path, stamp, stamp);
+  await h.tool('interaction', 'scapi_save_context', {action: 'list_saves', profile_name: 'Other'});
+  assert.equal((await h.check()).next, 'saved');
+  h.game.menu = false;
+  const done = await h.tool('interaction', 'scapi_tactical_checkpoint', {action: 'complete_save',
+    execution_id: h.task.execution_id, save_name: 'AI_Z4_PUSH.sng'});
+  assert.equal(done.save_confirmed, true, JSON.stringify(done));
+});
+
+test('an invalid save root at grant is not proof of an empty save list', async t => {
+  const h = await fixture(t);
+  const root = h.client.saveDir;
+  h.client.saveDir = join(root, 'not a directory');
+  await writeFile(h.client.saveDir, 'fixture');
+  await h.open('存档 first，保持暂停。');
+  h.client.saveDir = root;
+  await writeFile(join(h.profile, 'first.sng'), 'first');
+  const result = await h.tool('interaction', 'scapi_save_context',
+    {action: 'record_save', profile_name: 'Pilot', save_name: 'first'});
+  assert.equal(result.reason, 'save_scan_failed');
+  assert.equal(h.s.phase, 'player_control');
 });

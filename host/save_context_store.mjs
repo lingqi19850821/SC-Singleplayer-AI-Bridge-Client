@@ -825,8 +825,8 @@ export function normalizeSaveKey({save_name,profile_name='',sng_path=''}={}){
   };
 }
 
-export function scanSaveFiles(saveDir){
-  if(typeof saveDir!=='string'||!saveDir.trim())return [];
+export function scanSaveFiles(saveDir,{onError}={}){
+  if(typeof saveDir!=='string'||!saveDir.trim()){onError?.('');return [];}
   const root=resolve(saveDir);
   const rows=[];
 
@@ -834,7 +834,8 @@ export function scanSaveFiles(saveDir){
     let entries;
     try{
       entries=readdirSync(directory,{withFileTypes:true});
-    }catch{
+    }catch(error){
+      onError?.(profileParts.join('/'),error);
       return;
     }
     for(const entry of entries){
@@ -844,7 +845,8 @@ export function scanSaveFiles(saveDir){
       let stats;
       try{
         stats=statSync(fullPath,{bigint:true});
-      }catch{
+      }catch(error){
+        onError?.(profileParts.join('/'),error,entry.name.slice(0,-4));
         continue;
       }
       if(!stats.isFile())continue;

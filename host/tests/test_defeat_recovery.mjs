@@ -21,7 +21,7 @@ function health(run, paused) {
   };
 }
 
-async function fixture(t, {withSave = false, currentMissionSave = false} = {}) {
+async function fixture(t, {withSave = false, currentMissionSave = false, sameRunLabel = false} = {}) {
   // Coordinator tools, readiness and episode retirement run normally. The
   // screenshot, worker, native and role receipts below come from this fixture.
   const directory = await mkdtemp(join(tmpdir(), 'scapi-defeat-recovery-'));
@@ -54,10 +54,16 @@ async function fixture(t, {withSave = false, currentMissionSave = false} = {}) {
       return structuredClone({generation, episodeId, phase, state, admission, lastImageReceipt});
     },
   };
+  const previousRun = sameRunLabel ? newRun : oldRun;
   const loadedHealth = health(newRun, false);
-  const defeatedHealth = health(oldRun, true);
+  const defeatedHealth = health(previousRun, true);
+  defeatedHealth.session.epoch = 1;
   function pipe(state) {
     return {
+      async endInput() {
+        return {code: 0, signal: null, native_cleanup_status: 'cleaned',
+          native_cleanup_verified: true, native_cleanup: {fully_withdrawn: true}};
+      },
       async sessionControl({phase, run_ref}) {
         trace.push([phase, run_ref]);
         assert.equal(run_ref, state.run_ref);
@@ -81,11 +87,13 @@ async function fixture(t, {withSave = false, currentMissionSave = false} = {}) {
     store: {async append(type, data) { rows.push({type, data}); }},
     computerUse: {backend: 'native', lifecycle: cu}, saveDir, saveContextDir: join(directory, 'contexts'),
     createGamePreparation(options) {
-      assert.equal(options.nextFrom, oldPreparation.runRoot);
+      assert.equal(options.nextFrom, trace.filter(([phase]) => phase === 'worker_exit').length === 1
+        ? oldPreparation.runRoot : join(directory, 'new-run'));
       assert.equal(options.nextCleanup, nextCleanup);
       trace.push(['prepare', newRun]);
       return {
         runRoot: join(directory, 'new-run'),
+        async stop({nativeExit}) { return nativeExit; },
         async start() { return {config: 'fixture-config', episode: 'fixture-episode', python: 'fixture-python'}; },
       };
     },
@@ -109,26 +117,29 @@ async function fixture(t, {withSave = false, currentMissionSave = false} = {}) {
     async suspendNativeControl() { this.nativeControlSuspended = true; },
     async resumeNativeControl() { this.nativeControlSuspended = false; },
     async retireGameHost({transport}) {
-      assert.equal(transport, oldPipe);
-      trace.push(['worker_exit', oldRun]);
+      assert.equal(transport, trace.some(([phase]) => phase === 'connect') ? this.transport : oldPipe);
+      trace.push(['worker_exit', previousRun]);
       this.transport = this.transportReady = null;
     },
     async connect() {
       trace.push(['connect', newRun]);
       this.transport = pipe(loadedHealth);
+      client.currentGameEvidence = {transport: this.transport, preparation: client.nativeGamePreparation,
+        runRef: newRun, episodeId: client.session.episodeId,
+        evidence: {completion: Promise.resolve({nextCleanup, proof: {worker_exit: {worker_exit_observed: true}}})}};
       this.transportReady = Promise.resolve();
       client.runRef = newRun;
     },
     async close() {},
   };
   client.nativeGamePreparation = oldPreparation;
-  client.currentGameEvidence = {runRef: oldRun, transport: oldPipe, preparation: oldPreparation,
+  client.currentGameEvidence = {runRef: previousRun, transport: oldPipe, preparation: oldPreparation,
     evidence: {completion: Promise.resolve({nextCleanup, proof: {worker_exit: {worker_exit_observed: true}}})}};
   client.createSessionSupervisor();
   client.startPhaseObservation = () => {};
   const session = client.session;
-  Object.assign(session, {phase: 'playing', actionsAllowed: true, runRef: oldRun, health: structuredClone(defeatedHealth)});
-  client.runRef = oldRun;
+  Object.assign(session, {phase: 'playing', actionsAllowed: true, runRef: previousRun, health: structuredClone(defeatedHealth)});
+  client.runRef = previousRun;
   client.gameConfigurationReady = true;
   if (currentMissionSave) {
     // Seed the already-playing fixture with the Host's verified-save record.
@@ -442,4 +453,360 @@ test('ordinary tactical load keeps the existing menu navigation and handoff', as
   assert.deepEqual(await h.action(), {status: 'fixture_action_forwarded', run_ref: newRun});
   assert.deepEqual(h.trace.filter(([phase]) => ['end', 'connect', 'release'].includes(phase)), [['end', oldRun], ['connect', newRun], ['release', newRun]]);
   assert.equal(h.deliveries.tactics.some(row => row.type === 'defeat_recovery_request'), false);
+});
+
+// Model a worker replacement where both connections use the same public label.
+// The episode, epoch, original delivered challenge and worker still have to match.
+const relayFixture = (t, options = {}) => fixture(t, {...options, sameRunLabel: true});
+const message = {text: '请问操作组保留这些单位的原因。只问原因。'};
+const asked = {executor: 'operator', task_text: '请解释保留单位的原因，无需行动。'};
+async function send(h, text=message.text, executor=asked.executor){
+  assert.equal((await h.client.send({text})).status,'accepted');
+  const input=h.deliveries.interaction.findLast(row=>row.type==='player_message');
+  return {command_request_id:input.player_command_request.command_request_id,source_text:text,
+    decision:'execute',control:'none',executor,task_text:asked.task_text};
+}
+const submit=(h,args)=>h.tool('interaction','scapi_player_command',args);
+function credentials(h){
+  const requests=h.deliveries.operator.filter(m=>m.type==='session_readiness_request');
+  assert.equal(requests.length,1);
+  const {challenge_id,generation,run_ref}=requests[0];
+  assert.equal(run_ref,newRun);
+  return {challenge_id,generation,run_ref,ready:true};
+}
+async function verifyPlay(h,ready,tipId){
+  const accept=args=>h.tool('operator','scapi_session_ready',args);
+  for(const args of [{...ready,generation:'previous'},{...ready,challenge_id:'previous'},{...ready,run_ref:'wrong'}])
+    assert.equal((await accept(args)).status,'rejected');
+  assert.equal((await h.tool('tactics','scapi_session_ready',ready)).status,'rejected');
+  assert.equal((await h.action()).reason,'session_gameplay_not_released');
+  h.assertFrozen();
+  const reply=await accept(ready);
+  assert.equal(reply.status,'ready',JSON.stringify(reply));
+  if(tipId){
+    h.instruction('tips_close_after_roles_ready');h.assertFrozen();
+    expectAccepted(await h.observe('tips_dismissed',{execution_id:tipId,input_confirmed:true}));
+  }
+  assert.equal(h.session.phase,'playing');
+  assert.equal(h.session.actionsAllowed,true);
+  assert.deepEqual(await h.action(),{status:'fixture_action_forwarded',run_ref:newRun});
+  assert.equal((await accept(ready)).status,'rejected');
+  assert.deepEqual(h.trace.filter(([op])=>['worker_exit','connect','release'].includes(op)).map(([op])=>op),['worker_exit','connect','release']);
+}
+async function loaded(t,whileBinding=false){
+  const h=await relayFixture(t,{withSave:true,currentMissionSave:true});
+  const old=h.session.episodeId, ack=await h.defeat();
+  expectAccepted(await h.tool('tactics','scapi_defeat_recovery',{recovery_id:h.decision().recovery_id,decision:'load',...save}));
+  const id=await reachRestartTips(h,ack);
+  expectAccepted(await recoveryScene(h,id,'restart_gameplay'));
+  expectAccepted(await recoveryScene(h,id,'save_selected',save));
+  const connect=h.client.operator.connect.bind(h.client.operator);
+  let args;
+  h.client.operator.connect=async(...a)=>{
+    assert.equal(h.session.phase,'binding');
+    args=await send(h);
+    if(whileBinding)assert.equal((await submit(h,args)).status,'player_command_dispatched');
+    await connect(...a);
+  };
+  const receipt=await h.observe('game_loaded',{execution_id:id,scene:'gameplay',input_confirmed:true,...save});
+  expectAccepted(receipt);
+  assert.notEqual(h.session.episodeId,old);
+  assert.equal(h.session.phase,'handoff_ready');
+  assert.ok(args);
+  return {h,args,ready:credentials(h),id};
+}
+test('question received during binding and delivered at handoff preserves original readiness and first action',async t=>{
+  const {h,args,ready,id}=await loaded(t);
+  const goal=h.client.goalVersion,rev=h.session.playerExecutionRevision;
+  const sent=await submit(h,args);
+  assert.equal(sent.status,'player_command_dispatched');
+  assert.equal(h.client.goalVersion,goal);assert.equal(h.session.currentExecution().id,id);assert.equal(h.session.currentDefeatRecovery().execution.id,id);assert.notEqual(sent.execution_id,id);
+  const tasks=h.deliveries.operator.filter(m=>m.type==='player_command');
+  assert.equal(tasks.length,1);assert.equal(tasks[0].task_text,asked.task_text);
+  assert.equal(tasks[0].control,'none');
+  assert.ok(!JSON.stringify(tasks).includes(message.text));
+  assert.ok(!h.deliveries.tactics.some(m=>m.type==='player_command'||m.type==='player_command_update'));
+  assert.equal((await submit(h,args)).status,'rejected');
+  assert.equal((await submit(h,{...args,control:'api',execution_id:sent.execution_id})).status,'rejected');
+  await verifyPlay(h,ready);
+  assert.equal(h.session.playerExecutionRevision,rev);
+});
+test('directed question delivered inside binding preserves load, before identity exists',async t=>{
+  const {h,ready}=await loaded(t,true);
+  await verifyPlay(h,ready);
+});
+test('restart from scratch, Tactics question during Tips, no plan, no release until dismissal',async t=>{
+  const h=await fixture(t),ack=await h.defeat();
+  expectAccepted(await h.tool('tactics','scapi_defeat_recovery',{recovery_id:h.decision().recovery_id,decision:'restart'}));
+  const id=await reachRestartTips(h,ack), ready=credentials(h);
+  const args=await send(h,'只向战术组提问','tactics');
+  const reply=await submit(h,{...args,goal_effect:'preserve',lifecycle_action:'none'});
+  assert.equal(reply.status,'player_command_dispatched');
+  assert.doesNotMatch(reply.command.instruction,/制定\/调整计划|转交operator执行/);
+  assert.equal(h.deliveries.tactics.filter(row=>row.type==='player_command').length,1);
+  await verifyPlay(h,ready,id);
+});
+test('Stop while Operator relay pending blocks late receipt and readiness',async t=>{
+  const {h,args,ready}=await loaded(t);
+  const pending=Promise.withResolvers(),entered=Promise.withResolvers();
+  const deliver=h.session.deliver.bind(h.session);
+  h.session.deliver=async(role,m,opts)=>{
+    if(m[0].type==='player_command'){entered.resolve();await pending.promise;}
+    return deliver(role,m,opts);
+  };
+  const reply=submit(h,args);await entered.promise;
+  const stop=h.client.stop();pending.resolve();
+  assert.equal((await reply).status,'rejected');await stop;
+  assert.equal((await h.tool('operator','scapi_session_ready',ready)).status,'rejected');
+  assert.equal(h.session.phase,'stopped');h.assertFrozen();
+  assert.ok(!h.deliveries.operator.some(row=>row.type==='player_command'));
+});
+test('relay error is visible and leaves original readiness usable',async t=>{
+  const {h,args,ready}=await loaded(t);
+  const deliver=h.session.deliver.bind(h.session);
+  h.session.deliver=async(role,m,opts)=>{
+    if(m[0].type==='player_command')throw Error('test_receiver_unavailable');
+    return deliver(role,m,opts);
+  };
+  const result=await submit(h,args);
+  assert.equal(result.status,'failed');assert.equal(result.reason,'test_receiver_unavailable');
+  await verifyPlay(h,ready);
+});
+test('unbound, duplicate and wrong role rejected, notifications addressed, explicit CU still supersedes',async t=>{
+  const {h,args,ready}=await loaded(t);
+  assert.equal((await submit(h,{...args,source_text:'fake'})).status,'rejected');
+  assert.equal((await h.tool('tactics','scapi_player_command',args)).status,'rejected');
+  const notify=await send(h,'只告诉战术组','interaction');
+  assert.equal((await submit(h,args)).status,'rejected');
+  assert.equal((await submit(h,{...notify,notify_roles:['tactics'],notification_text:'测试消息'})).status,'player_command_dispatched');
+  assert.equal(h.deliveries.tactics.filter(m=>m.type==='player_notice').length,1);
+  assert.equal(h.deliveries.operator.filter(m=>m.type==='player_notice').length,0);
+  assert.deepEqual(credentials(h),ready);
+  const take=await send(h,'请交流组接手游戏菜单','interaction');
+  const result=await submit(h,{...take,control:'computer_use',lifecycle_action:'none',task_text:'接手游戏菜单'});
+  expectAccepted(result);
+  assert.equal((await h.tool('operator','scapi_session_ready',ready)).status,'rejected');
+  h.assertFrozen();
+});
+test('an accepted CU command survives an unrelated relay and its own continuation still has a distinct identity',async t=>{
+  const h=await relayFixture(t);
+  const take=await send(h,'请接手查看菜单','interaction');
+  const result=await submit(h,{...take,control:'computer_use',task_text:'查看菜单'});
+  expectAccepted(result);
+  const owner=h.session.currentExecution(), control=h.session.playerControl;
+  assert.ok(owner);assert.equal(owner.id,result.execution_id);
+  assert.equal((await submit(h,await send(h))).status,'player_command_dispatched');
+  assert.equal(h.session.currentExecution()?.id,owner.id);
+  assert.equal(h.session.playerControl,control);
+  assert.equal(h.session.executionOwnsCu(),true);
+  h.assertFrozen();
+});
+
+test('late response after owner changes and explicit superseded receipts cannot be reported as delivery',async t=>{
+  const {h,args}=await loaded(t);
+  const deliver=h.session.deliver.bind(h.session);
+  h.session.deliver=async(role,m,opts)=>m[0].type==='player_command'?{status:'superseded'}:deliver(role,m,opts);
+  assert.equal((await submit(h,args)).reason,'superseded_player_command');
+  const pending=Promise.withResolvers(),entered=Promise.withResolvers();
+  h.session.deliver=async(role,m,opts)=>{
+    if(m[0].type==='player_command'){entered.resolve();await pending.promise;}
+    return deliver(role,m,opts);
+  };
+  const delayed=submit(h,await send(h));await entered.promise;
+  const take=await send(h,'接手菜单','interaction');
+  expectAccepted(await submit(h,{...take,control:'computer_use',lifecycle_action:'none',task_text:'接手菜单'}));
+  pending.resolve();
+  assert.equal((await delayed).reason,'superseded_player_command');
+  assert.equal(h.session.executionOwnsCu(),true);
+  assert.ok(!h.deliveries.operator.some(row=>row.type==='player_command'));
+  h.assertFrozen();
+});
+test('a question during outcome observation preserves the same probe and both subsequent OKs',async t=>{
+  const h=await fixture(t), probe=await h.beginProbe();
+  const query=await send(h);
+  assert.equal((await submit(h,query)).status,'player_command_dispatched');
+  assert.equal(h.session.phase,'awaiting_outcome');
+  expectAccepted(await h.outcome('defeat',probe,{scene:'defeat_dialog'}));
+  const ack=h.instruction('defeat_recovery_acknowledge');
+  expectAccepted(await h.tool('tactics','scapi_defeat_recovery',{recovery_id:h.decision().recovery_id,decision:'restart'}));
+  const id=await reachRestartTips(h,ack);await verifyPlay(h,credentials(h),id);
+});
+test('player controls a genuine goal change, hidden chat stays private and normal instructions still dispatch',async t=>{
+  const h=await relayFixture(t);
+  const goal=h.client.goalVersion;
+  const source=await send(h,'请调整目标并告诉战术组。其他是私聊','tactics');
+  const result=await submit(h,{...source,goal_effect:'replace',task_text:'调整目标'});
+  assert.equal(result.status,'player_command_dispatched');
+  assert.equal(h.client.goalVersion,goal+1);
+  for(const rows of [h.deliveries.operator,h.deliveries.tactics]){
+    assert.equal(rows.filter(m=>m.type==='player_command_update').length,1);
+    assert.ok(!JSON.stringify(rows).includes('其他是私聊'));
+  }
+  assert.equal(h.session.actionsAllowed,true);
+});
+
+async function chooseLoad(h){
+  const ack=await h.defeat();
+  expectAccepted(await h.tool('tactics','scapi_defeat_recovery',{recovery_id:h.decision().recovery_id,decision:'load',...save}));
+  return ack;
+}
+async function restartPlayer(h){
+  const args=await send(h,'从头重开，不读存档','interaction');
+  return submit(h,{...args,control:'computer_use',lifecycle_action:'restart_mission',task_text:'从头重开，不读存档'});
+}
+async function tryOverride(h){
+  const result=await h.session.startTacticalLoad({request_message_id:'other-request',save_name:'other',profile_name:'nova'});
+  assert.equal(result.reason,'player_command_in_progress');
+}
+for(const stage of ['before score','after restart Tips','cancel load','cancel confirmation','load finished','bound load']){
+ test('player restart wins over Tactics load: '+stage,async t=>{
+  const h=await relayFixture(t,{withSave:true,currentMissionSave:true});
+  const ack=await chooseLoad(h), id=ack.execution_id;
+  const fromStart=['before score','after restart Tips'].includes(stage);
+  if(stage==='before score'){expectAccepted(await restartPlayer(h));await tryOverride(h);}
+  await reachRestartTips(h,ack);
+  if(stage==='before score'){
+    assert.ok(!h.deliveries.interaction.some(m=>m.authorization==='defeat_recovery_close_interim_tips'));
+    return verifyPlay(h,credentials(h),id);
+  }
+  if(stage==='after restart Tips'){expectAccepted(await restartPlayer(h));await tryOverride(h);}
+  expectAccepted(await recoveryScene(h,id,'restart_gameplay'));
+  if(stage==='after restart Tips'){
+    assert.ok(!h.deliveries.interaction.some(m=>m.authorization==='defeat_recovery_load_save'));
+    return verifyPlay(h,credentials(h));
+  }
+  if(stage!=='cancel load')expectAccepted(await recoveryScene(h,id,'save_selected',save));
+  if(stage==='cancel confirmation')expectAccepted(await recoveryScene(h,id,'load_confirmation'));
+  if(stage!=='bound load'){
+    const change=await restartPlayer(h);
+    assert.equal(change.authorization,'player_restart_recheck',JSON.stringify(change));
+    await tryOverride(h);
+    assert.equal((await recoveryScene(h,id,'save_selected',save)).status,'rejected');
+    if(stage.startsWith('cancel')){
+      expectAccepted(await recoveryScene(h,id,'restart_gameplay'));
+      return verifyPlay(h,credentials(h));
+    }
+  }
+  const complete=await h.observe('game_loaded',{execution_id:id,scene:'gameplay',input_confirmed:true,...save});
+  const stale=stage==='bound load'?credentials(h):null;
+  const navigation=stale?await restartPlayer(h):complete;
+  assert.equal(navigation.authorization,'restart_mission_navigation',JSON.stringify(navigation));
+  assert.notEqual(navigation.execution_id,id);
+  if(stale)assert.equal((await h.tool('operator','scapi_session_ready',stale)).status,'rejected');
+  assert.equal(h.trace.filter(([op])=>op==='worker_exit').length,2);
+  await tryOverride(h);h.assertFrozen();
+  assert.equal(h.deliveries.operator.filter(m=>m.type==='session_readiness_request').length,stale?1:0);
+});
+}
+test('one fresh observation on shared CU does not replace recovery or confer a click',async t=>{
+  const h=await fixture(t),ack=await h.defeat();
+  const args=await send(h,'再看一下画面');
+  const obs=h.deliveries.interaction.findLast(row=>row.type==='player_message').session_observation_request;
+  const req={event:'request_observation',source_text:args.source_text,observation_request_id:obs.observation_request_id};
+  const before=h.session.playerExecutionRevision;
+  assert.equal((await h.tool('interaction','scapi_session_observation',req)).status,'observation_authorized');
+  assert.equal((await h.tool('interaction','scapi_session_observation',req)).status,'rejected');
+  const receipt=await h.photograph({observation_request_id:req.observation_request_id});
+  assert.equal(receipt.cu_generation,h.cu.generation);
+  assert.equal(h.session.playerExecutionRevision,before);
+  assert.equal(h.session.currentDefeatRecovery().execution.id,ack.execution_id);
+  expectAccepted(await h.tool('tactics','scapi_defeat_recovery',{recovery_id:h.decision().recovery_id,decision:'restart'}));
+  const id=await reachRestartTips(h,ack);await verifyPlay(h,credentials(h),id);
+});
+test('notices respect real receipt shapes, same-episode independence, failed recipient and retirement',async t=>{
+ const h=await relayFixture(t);
+ const tactics=h.client.roles.tactics, original=tactics.deliver;
+ const pending=Promise.withResolvers(),entered=Promise.withResolvers();
+ tactics.deliver=async(m,o)=>{
+   if(m[0].type!=='player_notice')return original(m,o);
+   if(m[0].text==='pending'){entered.resolve();await pending.promise;}
+   if(m[0].text==='fail')throw Error('receiver failed');
+   if(o.guard())return {turn:{id:'tactics-turn'}};
+   return {status:'superseded'};
+ };
+ const notice=async text=>submit(h,{...await send(h,text,'interaction'),notify_roles:['tactics'],notification_text:text});
+ const a=notice('pending');await entered.promise;
+ const b=await notice('next');
+ assert.equal(b.notices[0].accepted,true);
+ pending.resolve();assert.equal((await a).notices[0].accepted,true);
+ assert.equal((await notice('fail')).reason,'player_notice_unconfirmed');
+ const wait=Promise.withResolvers(),started=Promise.withResolvers();
+ tactics.deliver=async(m,o)=>{
+   if(m[0].type!=='player_notice')return original(m,o);
+   started.resolve();await wait.promise;return original(m,o);
+ };
+ const previous=notice('old');await started.promise;await h.defeat();wait.resolve();
+ assert.equal((await previous).status,'rejected');
+ assert.ok(!h.deliveries.tactics.some(m=>m.type==='player_notice'&&m.text==='old'));
+});
+test('Operator player answer returns via Tactics independently of faults, and feedback never loads the quoted save',async t=>{
+ const h=await relayFixture(t,{withSave:true,currentMissionSave:true});
+ const ask=(from,to,text,kind='information')=>h.tool(from,'scapi_send',{to,kind,text});
+ assert.equal((await ask('interaction','tactics','玩家代问 Operator：为何潜地？')).status,'queued');
+ assert.equal((await ask('tactics','operator','玩家代问：为何潜地？')).status,'queued');
+ assert.equal((await ask('operator','tactics','玩家答复，请转交交流组：保留兵力。','feedback')).status,'queued');
+ assert.equal((await ask('tactics','interaction','玩家答复：保留兵力。','feedback')).status,'queued');
+ assert.equal((await ask('tactics','interaction','读档 ai_gettysburg_south_siege。 这是引用的旧答复。','feedback')).status,'queued');
+ await nextTurn();await nextTurn();
+ assert.equal(h.session.phase,'playing');
+ assert.ok(h.deliveries.interaction.some(m=>m.text==='玩家答复：保留兵力。'));
+ assert.equal(h.trace.some(([op])=>op==='worker_exit'),false);
+});
+
+function ownedMenuWorker(h){
+ const transport=h.client.operator.transport,control=transport.sessionControl.bind(transport);
+ h.defeatedHealth.paused=false;
+ transport.sessionControl=async args=>{
+   if(['freeze','player_control_observe'].includes(args.phase))
+     return {...h.defeatedHealth,status:args.phase==='freeze'?'frozen':'observed',generation:args.generation,
+       player_control_owned:true,handoff_held:true,actions_frozen:true,in_flight:0,
+       actions_armed:false,gameplay_allowed:false,role_protection_blocked:false};
+   return control(args);
+ };
+}
+test('same player source cannot take control after a second call consumed it while menu probe waited',async t=>{
+ const h=await relayFixture(t);
+ ownedMenuWorker(h);
+ const take=await send(h,'让交流控制菜单','interaction');
+ expectAccepted(await submit(h,{...take,control:'computer_use',task_text:'等待'}));
+ const owner=h.session.currentExecution();
+ assert.ok(h.session.playerMenu);
+ const query=await send(h);
+ const pending=Promise.withResolvers(), entered=Promise.withResolvers();
+ h.session.observeFrozenMenu=async()=>{entered.resolve();return pending.promise};
+ const call=submit(h,{...query,control:'api'});
+ await entered.promise;
+ assert.equal((await submit(h,query)).status,'player_command_dispatched');
+ pending.resolve({paused:false,menu_open:false});
+ assert.equal((await call).reason,'stale_or_unbound_player_command');
+ assert.equal(h.session.currentExecution(),owner);
+ h.assertFrozen();
+});
+test('original CU task still continues after a separate question, question ID is not a control capability',async t=>{
+ const h=await relayFixture(t);
+ ownedMenuWorker(h);
+ const take={...await send(h,'交流接手后恢复游戏','interaction'),control:'computer_use',task_text:'接手后恢复游戏'};
+ const owner=await submit(h,take);expectAccepted(owner);
+ const query=await send(h);const answer=await submit(h,query);
+ const resume={command_request_id:take.command_request_id,source_text:take.source_text,decision:'execute',control:'api',executor:'operator'};
+ assert.equal((await submit(h,{...resume,execution_id:answer.execution_id})).status,'rejected');
+ const menu=h.session.playerMenu;
+ assert.ok(menu);
+ const receipt=await submit(h,{...resume,execution_id:owner.execution_id});
+ expectAccepted(receipt);
+ assert.equal(h.session.currentExecution().apiRequested,true);
+ assert.equal(h.session.currentExecution().id,owner.execution_id);
+ assert.equal(h.session.currentExecution().executor,'operator');
+});
+test('stop after pending Load recheck cancels the previous authority and the restart',async t=>{
+ const h=await relayFixture(t,{withSave:true,currentMissionSave:true});
+ const ack=await chooseLoad(h),id=await reachRestartTips(h,ack);
+ expectAccepted(await recoveryScene(h,id,'restart_gameplay'));
+ expectAccepted(await recoveryScene(h,id,'save_selected',save));
+ assert.equal((await restartPlayer(h)).authorization,'player_restart_recheck');
+ const picture=await h.photograph();
+ await h.client.stop();
+ assert.equal((await h.tool('interaction','scapi_session_observation',{event:'game_loaded',scene:'gameplay',execution_id:id,input_confirmed:true,...picture})).status,'rejected');
+ assert.ok(!h.trace.some(([op])=>op==='connect'));
+ h.assertFrozen();
 });

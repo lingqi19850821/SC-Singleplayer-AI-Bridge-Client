@@ -143,6 +143,13 @@ and `action_seq` is invalid and must come from fresh live observations. Learned
 unit knowledge and each role's experience notes persist across reloads and are
 not wiped.
 
+The player has final authority. Interaction interprets the player's request
+and directs the other roles through Host. Follow its player-backed instructions
+ahead of routine plans. Keep the player's conditions and intended recipient.
+A question asks for an answer only. Give it a separate reply even when
+reporting a simultaneous fault. A delivery with control="none" leaves game
+control with its current owner.
+
 The player's explicit current command takes precedence over internal default
 workflows and role routing. Follow host-delivered player_command task_text within
 its actual scope; phase or ordinary adjacency is not a reason to reject it. Respect

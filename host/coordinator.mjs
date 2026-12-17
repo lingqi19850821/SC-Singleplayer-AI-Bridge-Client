@@ -815,7 +815,7 @@ export class ThreeRoleClient extends EventEmitter {
         }
         return result;},
       onFault:()=>this.setBindingRetryAvailability(false),
-      onPlayerCommand:command=>this.acceptPlayerDirective(command),
+      onPlayerCommand:(command,delivery)=>this.acceptPlayerDirective(command,delivery),
       tacticalSaveCooldownMs:this.tacticalSaveCooldownMs,
       onPlayerStart:async()=>{
         this.modelLock={locked:true,phase:'starting'};
@@ -1157,18 +1157,76 @@ export class ThreeRoleClient extends EventEmitter {
     }
     return result;
   }
-  refreshPreSaveScan(){
-    this.preSaveScan=scanSaveFiles(this.saveDir);
-    return this.preSaveScan;
+  // Browsing the save list can move preSaveScan. A CU save must always compare
+  // against the snapshot taken before that execution's first menu input.
+  saveSnapshot({beforeSave=false}={}){
+    const unreadable=[];
+    const files=scanSaveFiles(this.saveDir,{onError:(profile,error,name)=>{
+      // A player's first save can create the root. A missing root after a
+      // click, a disappearing profile or a failed stat is not evidence to retry.
+      if(beforeSave&&!profile&&name===undefined&&error?.code==='ENOENT')return;
+      unreadable.push({profile:profile.toLowerCase(),name:name?.toLowerCase()});
+    }});
+    return {files,unreadable};
   }
   capturePlayerSaveBaseline(source){
-    this.playerSaveBaseline=null;
-    const files=this.refreshPreSaveScan(),session=this.session,runRef=this.runRef,transport=this.operator?.transport;
+    this.saveBaseline=null;
+    const snapshot=this.saveSnapshot({beforeSave:true}),session=this.session,runRef=this.runRef,transport=this.operator?.transport;
+    this.preSaveScan=snapshot.files;
     const execution=session?.currentExecution();
-    if(source!=='player_control'||!execution||execution.source.kind==='tactical_checkpoint'||
-      !session.executionOwnsCu()||session.playerControl.observation_only===true||
-      !text(runRef)||session.runRef!==runRef||!transport)return;
-    this.playerSaveBaseline={session,execution,episodeId:session.episodeId,runRef,transport,files};
+    if(source!=='player_control'||!execution||!session.executionOwnsCu()||
+      session.playerControl.observation_only===true||!text(runRef)||session.runRef!==runRef||!transport)return;
+    this.saveBaseline={session,execution,episodeId:session.episodeId,runRef,transport,profile:this.activeSaveProfile,...snapshot};
+  }
+  currentSaveBaseline(){
+    const b=this.saveBaseline,s=this.session;
+    return b&&s===b.session&&!this.stopped&&!s.stopped&&s.phase==='player_control'&&s.episodeId===b.episodeId&&
+      s.runRef===b.runRef&&this.runRef===b.runRef&&s.currentExecution()===b.execution&&
+      (!b.execution.tactical_action||s.tacticalCheckpoint?.execution_id===b.execution.id)&&
+      this.operator?.transport===b.transport&&s.executionOwnsCu()&&s.playerControl.ready===true?b:null;
+  }
+  inspectSave(b,name,profile){
+    const after=this.saveSnapshot(),key=profile.toLowerCase();
+    const affectsTarget=issue=>(!key||!issue.profile||issue.profile===key)&&
+      (issue.name===undefined||issue.name===name.toLowerCase());
+    if(b.unreadable.some(affectsTarget)||after.unreadable.some(affectsTarget))
+      return {error:'save_scan_failed'};
+    const matches=row=>row.save_name.toLowerCase()===name.toLowerCase()&&
+      (!key||row.profile_name.toLowerCase()===key);
+    const old=b.files.filter(matches),now=after.files.filter(matches);
+    if(old.length>1||now.length>1)return {error:'ambiguous_save_profile'};
+    if(old.length&&old[0].save_key!==now[0]?.save_key)return {error:'save_target_changed'};
+    const file=now[0];
+    if(file&&!file.sng_size)return {error:'save_file_incomplete'};
+    return {files:after.files,file,written:!!file&&!!detectNewOrUpdatedSave(b.files,[file])};
+  }
+  async checkSave(args,tactical){
+    const b=this.currentSaveBaseline(),name=this.tacticalCheckpointSaveName(args.save_name);
+    if(!['save_game','overwrite_confirmation','other'].includes(args.scene)||
+      (args.profile_name!==undefined&&!text(args.profile_name)))return rejected('invalid_save_check');
+    if(!b||b.execution.id!==args.execution_id||!name||!!b.execution.tactical_action!==tactical||
+      (tactical&&(b.execution.tactical_action!=='save'||
+        b.execution.tactical_save_name.toLowerCase()!==name.toLowerCase())))
+      return rejected('stale_or_unbound_save');
+    const profile=text(args.profile_name)?args.profile_name.trim():b.profile||this.activeSaveProfile||'';
+    if(b.profile&&b.profile.toLowerCase()!==profile.toLowerCase())return rejected('save_profile_mismatch');
+    const generation=b.session.cuGeneration;
+    const cu=await b.session.cu.status(),image=cu.lastImageReceipt;
+    if(this.currentSaveBaseline()!==b||!cu.admission||cu.state!=='ready'||cu.episodeId!==b.episodeId||
+      cu.generation!==generation||generation!==b.session.cuGeneration||!image?.has_image||image.generation!==cu.generation||
+      !text(args.observation_id)||image.id!==args.observation_id||image.id===b.execution.previousImageId)
+      return rejected('fresh_cu_image_required');
+    const change=this.inspectSave(b,name,profile);
+    if(change.error)return rejected(change.error);
+    const result={status:'observed',save_name:name,file_updated:change.written,automatic_retry:false};
+    if(change.written)return {...result,next:'saved'};
+    if(args.scene==='overwrite_confirmation')return {...result,next:'verify_overwrite'};
+    // Interaction reads the actual dialog. A click receipt alone cannot confirm a save.
+    if(args.scene!=='save_game'||!text(image.confirmed_click_id)||
+      this.tacticalCheckpointSaveName(args.dialog_save_name).toLowerCase()!==name.toLowerCase()||b.retryIssued)
+      return {...result,next:'stop_retry'};
+    b.retryIssued=true;
+    return {...result,next:'retry_save',instruction:'Click Save once more on this same confirmed dialog, then verify the new screen and file. Do not double-click or cancel first.'};
   }
   tacticalCheckpointRequest(requestMessageId){
     const request=this.tacticalCheckpointRequests?.get(requestMessageId);
@@ -1224,6 +1282,7 @@ export class ThreeRoleClient extends EventEmitter {
   }
   async tacticalCheckpoint(role,args){
     if(role!=='interaction')return rejected('interaction_tactical_checkpoint_only');
+    if(args?.action==='check_save')return this.checkSave(args,true);
     if(!args||typeof args!=='object'||Array.isArray(args)||
       !['save','complete_save','cancel_save','load'].includes(args.action))
       return rejected('invalid_tactical_checkpoint_action');
@@ -1238,7 +1297,8 @@ export class ThreeRoleClient extends EventEmitter {
     if(['complete_save','cancel_save'].includes(args.action)&&!text(args.execution_id))
       return rejected('invalid_tactical_checkpoint_arguments');
     const explicitProfile=text(args.profile_name)?args.profile_name.trim():'';
-    const profile=explicitProfile||this.activeSaveProfile||'';
+    const boundProfile=args.action==='complete_save'?this.currentSaveBaseline()?.profile:null;
+    const profile=explicitProfile||boundProfile||this.activeSaveProfile||'';
     try{
       if(args.action==='save')return await this.tacticalCheckpointSave(args,profile);
       if(args.action==='complete_save')return await this.tacticalCheckpointCompleteSave(args,profile);
@@ -1264,7 +1324,11 @@ export class ThreeRoleClient extends EventEmitter {
     request.consumed=true;
     const result=await session.startTacticalSave({request_message_id:args.request_message_id,
       save_name:saveName,task_text:text(request.text)?request.text:'Tactical checkpoint save: '+saveName});
-    if(result?.status==='control_authorized'&&profile)this.activeSaveProfile=profile;
+    if(result?.status==='control_authorized'&&profile){
+      this.activeSaveProfile=profile;
+      const b=this.currentSaveBaseline();
+      if(b?.execution.id===result.execution_id)b.profile=profile;
+    }
     try{
       await this.record('tactical_checkpoint_save_started',{request_message_id:args.request_message_id,
         save_name:saveName,profile_name:profile??'',execution_id:result?.execution_id??null,
@@ -1280,22 +1344,14 @@ export class ThreeRoleClient extends EventEmitter {
     if(!execution||execution.tactical_action!=='save'||
       this.tacticalCheckpointSaveName(execution.tactical_save_name).toLowerCase()!==saveName.toLowerCase())
       return rejected('stale_or_unbound_tactical_save');
-    let afterScan;
-    try{afterScan=scanSaveFiles(this.saveDir);}
-    catch{return {status:'unavailable',reason:'save_scan_failed',automatic_retry:false};}
-    const requestedProfile=String(profile??'').toLowerCase();
-    const matches=afterScan.filter(row=>this.tacticalCheckpointSaveName(row.save_name).toLowerCase()===saveName.toLowerCase()&&
-      (!requestedProfile||String(row.profile_name??'').toLowerCase()===requestedProfile));
-    if(!matches.length)return {status:'rejected',reason:'save_file_not_found',automatic_retry:false};
-    const matched=matches[0];
+    const baseline=this.currentSaveBaseline();
+    if(!baseline)return rejected('stale_or_unbound_tactical_save');
+    if(baseline.profile&&profile.toLowerCase()!==baseline.profile.toLowerCase())return rejected('save_profile_mismatch');
+    const {files:afterScan,file:matched,written,error}=this.inspectSave(baseline,saveName,profile);
+    if(error)return rejected(error);
+    if(!matched)return rejected('save_file_not_found');
+    if(!written)return rejected('save_file_not_updated');
     const beforeScan=this.preSaveScan;
-    const before=(Array.isArray(beforeScan)?beforeScan:[]).find(row=>row.save_key===matched.save_key);
-    const changed=!before||Number(before.sng_size)!==Number(matched.sng_size)||
-      String(before.sng_mtime_ns)!==String(matched.sng_mtime_ns);
-    const detected=detectNewOrUpdatedSave(beforeScan,afterScan,
-      requestedProfile?{profile_name:requestedProfile}:{});
-    if(!changed&&detected?.save_key!==matched.save_key)
-      return {status:'rejected',reason:'save_file_not_updated',automatic_retry:false};
     const session=this.session,episodeId=session.episodeId;
     const result=await session.completeTacticalSave({execution_id:executionId,save_name:matched.save_name});
     if(result?.save_confirmed===true&&!this.stopped&&this.session===session&&session.episodeId===episodeId){
@@ -1608,12 +1664,14 @@ export class ThreeRoleClient extends EventEmitter {
   }
   async saveContext(role,args){
     if(role!=='interaction')return rejected('interaction_save_context_only');
+    if(args?.action==='check_save')return this.checkSave(args,false);
     if(!args||typeof args!=='object'||Array.isArray(args)||
       !['list_saves','record_save','prepare_load'].includes(args.action))return rejected('invalid_save_context_action');
     try{
       const explicitProfile=typeof args.profile_name==='string'&&args.profile_name.trim()?args.profile_name.trim():'';
       if(explicitProfile)this.activeSaveProfile=explicitProfile;
-      const effectiveProfile=explicitProfile||this.activeSaveProfile||'';
+      const boundProfile=args.action==='record_save'?this.currentSaveBaseline()?.profile:null;
+      const effectiveProfile=explicitProfile||boundProfile||this.activeSaveProfile||'';
       if(args.action==='list_saves'){
         const allFiles=scanSaveFiles(this.saveDir);
         this.preSaveScan=allFiles;
@@ -1624,15 +1682,26 @@ export class ThreeRoleClient extends EventEmitter {
           context_bundles:{...listed,total:entries.length,entries}};
       }
       if(args.action==='record_save'){
-        const playerSave=this.playerSaveBaseline;
-        const afterScan=scanSaveFiles(this.saveDir);
-        const beforeScan=this.preSaveScan;
-        const requestedName=typeof args.save_name==='string'?
-          args.save_name.trim().replace(/\.sng$/i,'').toLowerCase():null;
+        const playerSave=this.currentSaveBaseline();
+        if(playerSave?.execution.tactical_action)return rejected('player_save_required');
+        if(playerSave?.profile&&playerSave.profile.toLowerCase()!==effectiveProfile.toLowerCase())
+          return rejected('save_profile_mismatch');
+        const beforeScan=playerSave?.files??this.preSaveScan;
+        const requestedName=this.tacticalCheckpointSaveName(args.save_name);
         const requestedProfile=effectiveProfile.toLowerCase();
-        let selected=requestedName?afterScan.find(row=>row.save_name.toLowerCase()===requestedName&&
-          (!requestedProfile||String(row.profile_name??'').toLowerCase()===requestedProfile)):null;
-        if(!requestedName)selected=detectNewOrUpdatedSave(beforeScan,afterScan);
+        let selected,afterScan;
+        if(playerSave&&requestedName){
+          const change=this.inspectSave(playerSave,requestedName,requestedProfile);
+          if(change.error)return rejected(change.error);
+          if(change.file&&!change.written)return rejected('save_file_not_updated');
+          selected=change.file;
+          afterScan=change.files;
+        }else{
+          afterScan=scanSaveFiles(this.saveDir);
+          selected=requestedName?afterScan.find(row=>row.save_name.toLowerCase()===requestedName.toLowerCase()&&
+            (!requestedProfile||row.profile_name.toLowerCase()===requestedProfile)):
+            detectNewOrUpdatedSave(beforeScan,afterScan);
+        }
         if(!selected){
           this.preSaveScan=afterScan;
           return {status:'not_found',reason:'save_file_not_observed_on_disk'};
@@ -1659,15 +1728,9 @@ export class ThreeRoleClient extends EventEmitter {
           profile_name:saved.profile_name,sng_path:saved.sng_path,sng_size:saved.sng_size,
           has_snapshots:saved.snapshot_count>0};
         await this.record('save_context_recorded',{...recorded,slot_dir:saved.dir_name});
-        if(playerSave&&this.playerSaveBaseline===playerSave&&!this.stopped){
-          const {session,execution,episodeId,runRef,transport,files}=playerSave;
-          if(this.session===session&&session.phase==='player_control'&&session.episodeId===episodeId&&
-            session.runRef===runRef&&this.runRef===runRef&&session.currentExecution()===execution&&
-            this.operator?.transport===transport&&session.executionOwnsCu()&&session.playerControl.ready===true&&
-            detectNewOrUpdatedSave(files,[selected])){
-            execution.savedGame=true;
-            this.rememberMissionSave(selected);
-          }
+        if(playerSave&&this.currentSaveBaseline()===playerSave&&detectNewOrUpdatedSave(playerSave.files,[selected])){
+          playerSave.execution.savedGame=true;
+          this.rememberMissionSave(selected);
         }
         return recorded;
       }
@@ -2375,10 +2438,10 @@ export class ThreeRoleClient extends EventEmitter {
       ...(observation?.goal_version===goalVersion?{session_observation_request:observation}:{})}]);
     return {status:'accepted',goal_version:goalVersion};
   }
-  acceptPlayerDirective(command){
+  acceptPlayerDirective(command,relay){
     // Full source text is private audit/binding data. A local CU task is not a
     // new gameplay goal, nor a request to broadcast the player's questions.
-    const revision=this.playerDirectiveRevision=(this.playerDirectiveRevision??0)+1;
+    const revision=relay?null:(this.playerDirectiveRevision=(this.playerDirectiveRevision??0)+1);
     const changesGoal=command.goal_effect==='replace';
     if(changesGoal){this.goalVersion++;this.plans.clear();}
     const goal=this.goalVersion;
@@ -2388,6 +2451,10 @@ export class ThreeRoleClient extends EventEmitter {
       const options={guard};
       const delivery=role==='operator'?this.operator?.deliver(encodeInformationInput([notice]),options):this.roles[role]?.deliver([notice],options);
       delivery?.catch(error=>this.record('player_command_delivery_failed',{role,goal_version:goal,error:safeErrorMetadata(error)}).catch(()=>{}));
+      if(relay)relay.notices.push(Promise.resolve(delivery).then(
+        receipt=>({role,accepted:guard()&&receipt?.status!=='superseded'&&
+          (receipt?.status==='accepted'||text(receipt?.turnId??receipt?.turn?.id))}),
+        ()=>({role,accepted:false})));
     };
     if(changesGoal){
       const notice={type:'player_command_update',...metadata,task_text:command.task_text,text:command.task_text,
@@ -2398,7 +2465,7 @@ export class ThreeRoleClient extends EventEmitter {
       if(!ROLES.includes(role)||!text(command.notification_text))continue;
       send(role,{type:'player_notice',...metadata,text:command.notification_text,
         instruction:'玩家明确要求向你传达这条信息；这是通知，不是执行指令，也不是游戏动作或暂停已成功的证据。'},
-        ()=>!this.stopped&&this.playerDirectiveRevision===revision);
+        ()=>!this.stopped&&(relay?relay.current():this.playerDirectiveRevision===revision));
     }
     this.record('player_command_accepted',{...command,goal_version:goal}).catch(error=>this.fatal(error));
     return goal;
@@ -3693,7 +3760,9 @@ export class ThreeRoleClient extends EventEmitter {
       !['save','load'].includes(structured.action)||!this.tacticalCheckpointSaveName(structured.save_name)||
       (structured.profile_name!==undefined&&!text(structured.profile_name))))
       return rejected('invalid_tactical_checkpoint_route');
-    const checkpoint=structured??(fromTactics&&!restart?tacticalLoadFromText(args.text):null);
+    // A quoted save name in a player's answer is not a tactical load.
+    const checkpoint=structured??(fromTactics&&!restart&&(args.kind==='intent'||args.kind===undefined)?
+      tacticalLoadFromText(args.text):null);
     const directLoad=checkpoint?.action==='load';
     if(restart&&(!text(this.runRef)||args.run_ref!==this.runRef||args.goal_version!==this.goalVersion||
       !text(args.episode_id)||args.episode_id!==this.session?.episodeId))
@@ -4147,7 +4216,7 @@ export class ThreeRoleClient extends EventEmitter {
         else if(['knowledge','tips','terrain','minimap'].includes(source)&&this.operator?.transport)
           result=(await this.operator.transport.request({op:'reference_read',args})).result;
         else result={status:'unavailable',reason:'reference_unavailable'};
-        if(source==='minimap')return minimapToolResult(result);
+        if(source==='minimap')return minimapToolResult(result,role);
       }else result=rejected('unsupported_tool');
       return toolResult(result);
     })().catch(error=>toolResult({status:'unavailable',reason:'host_tool_failed',error:safeErrorMetadata(error),automatic_retry:false}));
