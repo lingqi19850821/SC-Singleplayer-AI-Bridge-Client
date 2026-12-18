@@ -12,6 +12,28 @@ const manual=(mode,query)=>{
   return flatten(response.excerpts.map(row=>row.text).join(' '));
 };
 
+function checkNotebookGuidance(input) {
+  const text=flatten(input);
+  assert.match(text,/read notes explicitly/i);
+  assert.match(text,/search, get or list/i);
+  assert.match(text,/seeing a unit or building never triggers a notebook lookup/i);
+  assert.match(text,/write returns its result without sending the note again/i);
+  assert.doesNotMatch(text,/automatic (experience )?delivery pushes|just-(?:written|authored) entry|exact legitimately observed unit\/building name matches/i);
+}
+
+test('the player manual separates requested notes from automatic game information and Tips',()=>{
+  const notes=manual('topic','authored-experience');
+  checkNotebookGuidance(notes);
+  assert.match(notes,/isolated_scope/);
+  assert.match(notes,/history:true/);
+  const automatic=manual('topic','automatic-information');
+  assert.doesNotMatch(automatic,/Sources: [^.]*\bexperience\b|experience entries deduplicate/i);
+  assert.match(automatic,/knowledge_updates/);
+  assert.match(automatic,/type:"tips"/);
+  assert.match(automatic,/first learning/i);
+  assert.doesNotMatch(notes,/Tips unlock from.*enabled controls/);
+});
+
 test('thread creation carries compaction and learning rules without granting another role control',async()=>{
   let current;
   const client=new ThreeRoleClient({rpc:{async request(method,params){
@@ -24,11 +46,18 @@ test('thread creation carries compaction and learning rules without granting ano
     const text=flatten(current.baseInstructions);
     assert.equal(current.baseInstructions,rolePrompt(role));
     assert.deepEqual(current.dynamicTools,roleTools(role));
+    checkNotebookGuidance(current.baseInstructions);
+    const notebook=current.dynamicTools.find(tool=>tool.name==='scapi_experience');
+    checkNotebookGuidance(notebook.description);
+    for(const op of ['search','get','list','record','revise','refute']){
+      assert.ok(notebook.inputSchema.properties.operation.enum.includes(op));
+    }
     assert.match(text,/without advance warning.*host_role_status/);
     assert.match(text,/Interaction compaction does not pause play/);
     assert.match(text,/Tactics compaction does not pause play.*Operator makes independent decisions/);
     assert.match(text,/pauses for Operator compaction.*verifies resumption.*player's pause remains/);
-    assert.match(text,/turn_checkpoint_recommended.*separate from context compaction/);
+    assert.match(text,/Recovery records keep their original observation times/);
+    assert.doesNotMatch(text,/turn_checkpoint_(recommended|continue)|end the current turn with empty or minimal text/i);
     assert.match(text,/single-selected.*stable for two continuous seconds/);
     assert.match(text,/without explaining what an ability does/);
     assert.doesNotMatch(text,/One worker extracts|aligned_to_parent|design concrete experiments|experiment target|queue routine production|victim_entity_token/i);

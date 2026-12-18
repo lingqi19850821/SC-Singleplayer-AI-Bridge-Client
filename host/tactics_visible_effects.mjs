@@ -1,4 +1,4 @@
-// Only the current, player-visible unit view can establish these spell effects.
+// Only the current, player-visible unit view can establish these effects and fighter groups.
 // Damage events, selected-unit values, historical buildings and own-unit lists cannot.
 const effects=['locked_down','irradiated','defensive_matrix','stasis_field','plagued'];
 const relations=new Set(['own','allied','enemy','neutral']);
@@ -26,10 +26,36 @@ function visibleRows(view){
   return result.sort((a,b)=>a.entity_token.localeCompare(b.entity_token));
 }
 
+const headings=new Set(['N','NE','E','SE','S','SW','W','NW','mixed']);
+
+// This grid belongs to the camera, not to the map sectors in enemy_observed.
+// Older APIs supply only a total and occupied cells. Never guess their split.
+function visibleFighters(view){
+  if(!isCurrentView(view)||!Number.isSafeInteger(view.observed_tick_ms)||!isObject(view.interceptors))return null;
+  const groups={};
+  for(const relation of relations){
+    const row=view.interceptors[relation];
+    if(!Number.isSafeInteger(row?.count)||row.count<=0||!Array.isArray(row.cells)||
+       !row.cells.length||row.cells.length>9||row.cells.length>row.count||
+       !row.cells.every((n,i)=>Number.isInteger(n)&&n>=1&&n<=9&&(!i||n>row.cells[i-1])))continue;
+    const group={count:row.count,cells:[...row.cells]};
+    const counts=row.cell_counts;
+    if(Array.isArray(counts)&&counts.length===9&&
+       counts.every((n,i)=>Number.isSafeInteger(n)&&n>=0&&((n>0)===row.cells.includes(i+1)))&&
+       counts.reduce((sum,n)=>sum+n,0)===row.count){
+      group.cell_counts=[...counts];
+      if(headings.has(row.trend))group.trend=row.trend;
+    }
+    groups[relation]=group;
+  }
+  return Object.keys(groups).length?{observed_tick_ms:view.observed_tick_ms,groups}:null;
+}
+
 export class TacticsVisibleEffects {
   constructor(applyPatch){
     this.applyPatch=applyPatch;
     this.baseline=null;
+    this.fighters=null;
     this.rows=[];
     this.key='[]';
     this.tick=null;
@@ -56,6 +82,8 @@ export class TacticsVisibleEffects {
           this.applyPatch(this.baseline,record.result);
       }catch{this.baseline=null;}
     }
+    // Keep the existing spell wakeup decision independent of fighter motion.
+    this.fighters=visibleFighters(view);
     const rows=visibleRows(view),key=JSON.stringify(rows),changed=key!==this.key;
     this.key=key;this.rows=rows;
     this.tick=Number.isSafeInteger(view?.observed_tick_ms)?view.observed_tick_ms:null;
@@ -63,6 +91,7 @@ export class TacticsVisibleEffects {
   }
 
   project(result){
+    if(this.fighters)result.viewport_interceptors=structuredClone(this.fighters);
     if(this.rows.length)result.visible_unit_effects={observed_tick_ms:this.tick,units:structuredClone(this.rows)};
     return result;
   }
@@ -96,6 +125,10 @@ export function omitCachedCombatEffects(record){
       if(/^\/units\/[^/]+\/visible_states\/\d+$/.test(path)&&effects.includes(value))delete set[path];
     }
     return record;
+  }
+  if(record.source==='tactics_macro_digest'&&isObject(record.result)){
+    delete record.result.viewport_interceptors;
+    delete record.result.recent_interceptors;
   }
   if(record.source==='observe_view')stripView(record.result);
   if(record.source==='observe_view'&&isObject(record.result?.units)){

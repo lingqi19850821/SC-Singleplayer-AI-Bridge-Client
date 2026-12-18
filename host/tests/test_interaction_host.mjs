@@ -20,7 +20,14 @@ test('real role startup, before-game Interaction manual query and Host session r
    assert.equal(tools.includes('scapi_player_command'),role==='interaction');
    assert.equal(tools.includes('scapi_action'),role==='operator');
    assert.match(request.baseInstructions,/Interaction interprets the player's request/);
-   if(role==='interaction')assert.match(request.baseInstructions,/query:"interaction-host-guide"/);
+   if(role==='interaction'){
+     assert.match(request.baseInstructions,/query:"interaction-host-guide"/);
+     assert.match(request.baseInstructions,/defeat_score[^.]+input_confirmed=true/);
+     assert.match(request.baseInstructions,/before you click[^]*?input_confirmed=false/);
+     assert.match(request.baseInstructions,/load_save_navigation resumes/);
+     const observe=request.dynamicTools.find(t=>t.name==='scapi_session_observation');
+     assert.match(observe.description,/defeat_score and input_confirmed=false/);
+   }
    if(role==='tactics')assert.match(request.baseInstructions,/separate feedback message/);
    if(role==='operator')assert.match(request.baseInstructions,/玩家答复，请转交交流组/);
  }
@@ -39,7 +46,7 @@ test('real role startup, before-game Interaction manual query and Host session r
  const guide=await call('scapi_reference',{source:'manual',mode:'topic',query:'interaction-host-guide'});
  const body=guide.excerpts[0].text;
  assert.equal(guide.status,'ok');
- for(const term of ['scapi_session_observation','control:"none"','goal_effect:"preserve"','command_request_id','scapi_send','scapi_player_intent','defeat','restart_mission','handoff_ready','player_restart_recheck','Stop'])assert.ok(body.includes(term),term);
+ for(const term of ['scapi_session_observation','control:"none"','goal_effect:"preserve"','command_request_id','scapi_send','scapi_player_intent','defeat','input_confirmed=false','load_save_navigation','restart_mission','handoff_ready','player_restart_recheck','Stop'])assert.ok(body.includes(term),term);
  assert.equal((await call('scapi_reference',{mode:'topic',query:'lifecycle-and-results'})).status,'ok');
  assert.equal((await call('scapi_reference',{mode:'op',query:'select_group'})).status,'ok');
  assert.equal((await call('scapi_reference',{mode:'topic',query:'unknown'})).status,'rejected');

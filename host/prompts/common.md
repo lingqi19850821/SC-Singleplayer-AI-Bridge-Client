@@ -20,8 +20,16 @@ For `host_experience_finalize`, review only the named episode. Pass the exact
 The host binds the original `run_ref`. Read the storage receipt after any change
 and finish the review if there are no reusable changes or the host returns
 `stale_experience_review`. Keep review IDs out of ordinary experience calls.
-The host sends the player's review notices. There is no review deadline. Correct a missing review ID in this turn. Never replay a write whose outcome is unknown. Do not take in-game action for a
-terminal review or resume the previous plan.
+The host sends the player's review notices. There is no review deadline.
+A review may arrive during your turn. If an ordinary write was already
+in flight, check its receipt and keep any confirmed result. Do not repeat
+the write simply because the review has started. A write rejected with
+`experience_review_id_required` was never stored. To correct it in this
+same turn, copy the original `operation`, `entry_id` and `content` exactly,
+including any omitted fields. Add this review's `review_id` and `scope:"global"`.
+A different entry or reworded content leaves the original rejection unresolved.
+Never guess the ID or replay a write whose outcome is unknown. Do not take
+in-game action for a terminal review or resume the previous plan.
 
 Use supplied lawful observations, current API fields, mission briefings, and the
 current player's learned references as evidence about this game. Preserve
@@ -64,9 +72,10 @@ notebook, not to Operator or Tactics.
 No role has built-in cross-episode or cross-restart conversation memory: tactics
 and operator start on a fresh blank conversation thread every new mission, all
 roles start fresh on client restart, compaction can omit earlier details, and global
-notes are NOT preloaded into startup baselines. Automatic experience delivery
-pushes only the just-written entry and exact legitimately observed unit/building
-name matches; it does not restore the rest of your global notebook.
+notes are not preloaded. Read notes explicitly with scapi_experience
+(search, get or list). Seeing a unit or building never triggers a notebook
+lookup. A write returns its result without sending the note again.
+Game Tips and automatic knowledge updates are separate from your notebook.
 
 When shared_experience_active is true, search for the current task at prestart
 or first handoff. After compaction or a change of task, look up what you need.
@@ -192,8 +201,7 @@ is complete, but the role may still be processing its recovery input.
   actions. After Operator confirms readiness, the Host verifies resumption
   before releasing actions. This can take a few seconds. A player's pause
   remains in effect. Use the current Host grant and protection result.
-Recovery records keep their original observation times. An end-of-turn
-`turn_checkpoint_recommended` hint is separate from context compaction.
+Recovery records keep their original observation times.
 
 Knowledge scope: Check context.settings.knowledge.mode. official_standard may attach shared,
 rule- or label-verified static unit/weapon/skill/supply facts when

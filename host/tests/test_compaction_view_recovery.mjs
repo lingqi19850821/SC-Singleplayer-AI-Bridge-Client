@@ -77,6 +77,10 @@ function setup({compact=true,menu=false}={}){
 for(const [name,initial,changes,expected] of [
   ['first sight',{},patch({'/interceptors/enemy':fighters().enemy}),fighters()],
   ['movement',fighters(),move(5),fighters(5)],
+  ['redistribution',{enemy:{count:8,cells:[5,6],cell_counts:[0,0,0,0,7,1,0,0,0],trend:'W'}},
+    patch({'/interceptors/enemy/cell_counts/4':1,'/interceptors/enemy/cell_counts/5':7,
+      '/interceptors/enemy/trend':'E'}),
+    {enemy:{count:8,cells:[5,6],cell_counts:[0,0,0,0,1,7,0,0,0],trend:'E'}}],
   ['disappearance',fighters(),patch({},['/interceptors/enemy']),{}],
 ]){
   test('accepted recovery followed by interceptor '+name,async()=>{

@@ -72,6 +72,73 @@ test('Operator recovery omits cached spells while leaving original live data and
   assert.deepEqual(s.view.units[token].visible_states,['cloaked','irradiated']);
 });
 
+const fleet=(center=7,trend='W')=>({count:8,cells:[5,6],
+  cell_counts:[0,0,0,0,center,8-center,0,0,0],trend});
+
+test('only launched fighters on screen remain visible in the ordinary Tactics digest without extra wakeups',()=>{
+  const d=new TacticsMacroDigest();
+  const sight=(tick,enemy)=>replace({...view({}),observed_tick_ms:tick,interceptors:enemy?{enemy}:{}});
+  deliver(d,[sight(10)]);
+  d.takeDigest({now:0});
+  assert.equal(deliver(d,[sight(20,{...fleet(),x:42,target:'private',parent:'not_visible'})]).majorEvent,false);
+  assert.equal(d.takeDigest({now:4000}),null);
+  const first=d.takeDigest({now:15000});
+  assert.equal(first.result.enemy_observed.total,0);
+  assert.deepEqual(first.result.viewport_interceptors,{observed_tick_ms:20,groups:{enemy:fleet()}});
+  assert.equal(first.result.recent_interceptors,undefined);
+  assert.equal(deliver(d,[patch({'/interceptors/enemy/cell_counts/4':1,
+    '/interceptors/enemy/cell_counts/5':7,'/interceptors/enemy/trend':'E','/observed_tick_ms':30})]).majorEvent,false);
+  assert.equal(d.takeDigest({now:22000}),null);
+  const latest=d.takeDigest({now:30000});
+  assert.deepEqual(latest.result.viewport_interceptors.groups.enemy,fleet(1,'E'));
+  assert.equal(d.recoveryRecords().find(r=>r.source==='tactics_macro_digest').result.viewport_interceptors,undefined);
+  deliver(d,[sight(40)]);
+  const absent=d.takeDigest({now:45000});
+  assert.equal(absent.result.viewport_interceptors,undefined);
+  assert.equal(absent.result.recent_interceptors,undefined);
+  assert.equal(d.takeDigest({now:60000}),null);
+});
+
+test('brief sightings survive to one accepted digest, stay historical and cannot cross runs or a late commit',()=>{
+  const d=new TacticsMacroDigest();
+  const shot=tick=>deliver(d,[replace({...view({}),observed_tick_ms:tick,interceptors:{enemy:fleet()}})]);
+  const clear=()=>deliver(d,[replace(view({}))]);
+  clear();d.takeDigest({now:0});
+  shot(100);clear();
+  assert.equal(d.takeDigest({now:8000}),null);
+  const first=d.takeDigest({now:15000,stage:true});
+  assert.deepEqual(first.result.recent_interceptors,{enemy:100});
+  assert.equal(first.result.viewport_interceptors,undefined);
+  assert.equal(d.recoveryRecords().find(r=>r.source==='tactics_macro_digest').result.recent_interceptors,undefined);
+  const retry=d.takeDigest({now:15001,stage:true});
+  assert.deepEqual(retry.result.recent_interceptors,{enemy:100});
+  shot(140);clear();retry.commit();
+  assert.deepEqual(d.takeDigest({now:30001}).result.recent_interceptors,{enemy:140});
+  assert.equal(d.takeDigest({now:45001}),null);
+  shot(200);clear();d.reset('next');
+  assert.equal(d.payload.recent_interceptors,undefined);
+});
+
+test('legacy grid, busy and stale observations do not invent a fighter track or a carrier',()=>{
+  const d=new TacticsMacroDigest();
+  const legacy={count:3,cells:[2,6]};
+  const observation=replace({...view({}),interceptors:{enemy:legacy}});
+  for(const extra of [{replayed:true},{historical:true},{run_ref:'other',historical:true}]){
+    deliver(d,[observation],extra);
+    assert.equal(d.payload.viewport_interceptors,undefined);
+    assert.equal(d.payload.recent_interceptors,undefined);
+  }
+  deliver(d,[observation]);
+  assert.deepEqual(d.payload.viewport_interceptors.groups.enemy,legacy);
+  deliver(d,[replace({status:'rejected',reason:'busy'})]);
+  assert.equal(d.payload.viewport_interceptors,undefined);
+  deliver(d,[patch({'/observed_tick_ms':200})]);
+  assert.deepEqual(d.payload.viewport_interceptors.groups.enemy,legacy);
+  deliver(d,[replace({...view({}),temporal:'last_observed_not_current',interceptors:{enemy:fleet()}})]);
+  assert.equal(d.payload.viewport_interceptors,undefined);
+  assert.equal(d.payload.enemy_observed.total,0);
+});
+
 test('the real Host fanout sends screen effects and slot legend to the two playing roles only',async()=>{
   const calls=[],operatorInputs=[];
   const client=new ThreeRoleClient({rpc:{async request(method,params){
@@ -98,6 +165,7 @@ test('the real Host fanout sends screen effects and slot legend to the two playi
   };
   const settleView=view({[token]:enemy(['locked_down','defensive_matrix']),
     'entity:other':enemy([],{entity_token:'entity:other',player_slot:3})});
+  settleView.interceptors={enemy:fleet()};
   await send([replace({status:'available',world_pixels:{width_px:4096,height_px:4096},player_colors:legend},
     'minimap_geometry'),replace(settleView)]);
   const received=thread=>calls.filter(call=>call.thread===thread).flatMap(c=>c.messages).flatMap(m=>m.records??[]);
@@ -106,6 +174,8 @@ test('the real Host fanout sends screen effects and slot legend to the two playi
   assert.deepEqual(digest.visible_unit_effects.units[0].visible_states,['locked_down','defensive_matrix']);
   assert.deepEqual(digest.enemy_observed.groups_by_player_slot.map(g=>g.player_slot),[3,7]);
   assert.equal(digest.player_colors.slots[6].player_slot,7);
+  assert.deepEqual(digest.viewport_interceptors.groups.enemy,fleet());
+  assert.deepEqual(operatorInputs[0].records.find(r=>r.source==='observe_view').result.interceptors.enemy,fleet());
   assert.ok(!received('tactics').some(r=>r.source==='observe_view'));
   assert.ok(operatorInputs.flatMap(m=>m.records??[]).some(r=>r.source==='observe_view'&&r.result.units[token].player_slot===7));
   assert.deepEqual(received('interaction'),[]);

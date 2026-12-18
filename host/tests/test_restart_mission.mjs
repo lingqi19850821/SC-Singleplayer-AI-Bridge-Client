@@ -685,3 +685,18 @@ test('normal Tactics digest and context recovery carry the current episode and g
   assert.equal(recovery.goal_version, h.client.goalVersion);
   assert.equal(recovery.run_ref, run);
 });
+
+test('explicit mission restart can observe a score that already replaced the dialog, then needs a real new OK', async t => {
+  const h = await fixture(t);
+  const {execution_id} = await h.tool('interaction', 'scapi_player_command', await h.playerArguments());
+  assert.equal((await h.report(execution_id, 'defeat_dialog')).authorization, 'restart_mission_acknowledge_defeat');
+  const score = {execution_id, event:'restart_mission_observed', scene:'defeat_score',
+    input_confirmed:false, ...h.photograph()};
+  const report = fields => h.tool('interaction','scapi_session_observation',{...score,...fields});
+  assert.equal((await report({observation_id:'stale'})).status, 'rejected');
+  assert.equal((await report()).authorization, 'restart_mission_confirm_defeat_score');
+  assert.equal((await report()).status, 'rejected');
+  assert.equal((await report({...h.photograph(),scene:'restart_gameplay'})).status, 'rejected');
+  assert.equal((await h.report(execution_id,'restart_gameplay','new-ok')).status,'awaiting_role_readiness');
+  assert.equal(h.session.actionsAllowed,false);
+});

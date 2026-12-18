@@ -3,6 +3,12 @@ import {compactCard,deltaRecord,groupUnitChanges} from './information_projection
 import {isCurrentView,omitCachedCombatEffects} from './tactics_visible_effects.mjs';
 const own=(value,key)=>Object.prototype.hasOwnProperty.call(value,key);
 const copy=value=>structuredClone(value);
+const viewportMarkers='view_minimap_markers';
+function belongsToView(snapshot,view){
+  const camera=view?.terrain?.camera??view?.camera;
+  return isCurrentView(view)&&camera&&snapshot?.camera&&
+    ['x','y','width','height'].every(k=>Number.isFinite(camera[k])&&camera[k]===snapshot.camera[k]);
+}
 function encode(value){
   if(typeof value==='number'&&Object.is(value,-0))return '-0';
   if(Array.isArray(value))return '['+value.map(encode).join(',')+']';
@@ -322,6 +328,15 @@ export class PlayerInformationState {
     const output=messages.map(sourceMessage=>{
       let message=withoutCachedThreats(sourceMessage);
       if(message!==sourceMessage)sanitized=true;
+      // Keep the envelope and its ACK identity. A replayed minimap is never
+      // evidence of what is displayed at the current camera.
+      if(message.historical===true||message.replayed===true){
+        const key=Array.isArray(message.records)?'records':'observations';
+        if(Array.isArray(message[key])&&message[key].some(r=>r.source===viewportMarkers)){
+          message={...message,[key]:message[key].filter(r=>r.source!==viewportMarkers)};
+          sanitized=true;
+        }
+      }
       // Only the trusted host supplies the live run independently of the stored
       // batch's origin. A fresh cache can accept same-run replay without ever
       // treating an old-run historical payload as its current baseline.
@@ -344,6 +359,16 @@ export class PlayerInformationState {
       const records=message[key].map(record=>{
         const source=record.source;
         if(typeof source!=='string'||!record.result)return record;
+        if(source===viewportMarkers){
+          if(record.result.status!=='observed'){
+            states.delete(source);recordsState.delete(source);
+            return record;
+          }
+          if(!belongsToView(record.result,states.get('observe_view'))){
+            sanitized=true;
+            return {source,update:'replace',result:{status:'unavailable',reason:'viewport_changed'}};
+          }
+        }
         collectRecentThreats(record,recentThreats,message.historical===true||message.replayed===true);
         const managed=['observe_view','own_units','resource_sites'].includes(source);
         const recoverable=(record.update==='replace'||managed)&&
@@ -379,11 +404,32 @@ export class PlayerInformationState {
         // The first live view after a filtered input must also restore fields
         // that were unchanged on the wire. Consume this obligation on ACK only.
         if(source==='observe_view'){
+          if(states.has(viewportMarkers)&&(message.historical===true||message.replayed===true||
+              !belongsToView(states.get(viewportMarkers),states.get(source)))){
+            states.delete(viewportMarkers);recordsState.delete(viewportMarkers);
+          }
           if(message.historical===true||message.replayed===true)viewNeedsRefresh=true;
           else if(viewNeedsRefresh){
             changed=true;projected=recordsState.get(source);
             if(isCurrentView(projected.result))viewNeedsRefresh=false;
             else projected=omitCachedCombatEffects(copy(projected));
+          }
+        }
+        // A delivered view should be readable without replaying a chain of
+        // grid-index edits. Preserve the original patches for the wire baseline.
+        if(source==='observe_view'&&projected.update==='patch'&&!message.historical&&
+           !message.replayed&&!record.restored_from_cache&&isCurrentView(states.get(source))){
+          const fighters=states.get(source).interceptors;
+          if(fighters&&Object.values(fighters).some(group=>Array.isArray(group?.cell_counts))){
+            const {set,remove}=projected.result;
+            const outside=path=>path!=='/interceptors'&&!path.startsWith('/interceptors/');
+            if(!Object.hasOwn(set,'')){
+              projected={...projected,result:{
+                set:{...Object.fromEntries(Object.entries(set).filter(([path])=>outside(path))),
+                     '/interceptors':copy(fighters)},
+                remove:remove.filter(outside)}};
+              sanitized=true;
+            }
           }
         }
         return projected;
@@ -396,7 +442,7 @@ export class PlayerInformationState {
       const message=output[i];
       if(message?.historical!==true&&message?.replayed!==true)continue;
       const key=Array.isArray(message.records)?'records':'observations';
-      const field=r=>r?.source==='observe_view'||r?.source==='selected_panel';
+      const field=r=>r?.source==='observe_view'||r?.source==='selected_panel'||r?.source==='tactics_macro_digest';
       if(!Array.isArray(message[key])||!message[key].some(field))continue;
       output[i]={...message,[key]:message[key].map(r=>field(r)?omitCachedCombatEffects(copy(r)):r)};
       sanitized=true;

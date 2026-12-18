@@ -5,9 +5,20 @@ import {gunzipSync,inflateSync,inflateRawSync,brotliDecompressSync} from 'node:z
 import {performance} from 'node:perf_hooks';
 import {completedWebSocketSampling,createRateLimitTelemetry,observeHttpSampling,requestIdentity} from './codex_429_telemetry.mjs';
 
-const HARD_QUOTA_CODES=new Set(['usage_limit_reached','usage_limit_exceeded','insufficient_quota']);
+const HARD_QUOTA_CODES=new Set(['usage_limit_reached','usage_limit_exceeded','insufficient_quota',
+  'billing_hard_limit_reached','quota_exceeded','organization_usage_limit_exceeded',
+  'organization_spend_limit_exceeded','api_key_spend_limit_exceeded','project_spend_limit_exceeded',
+  'session_budget_exceeded','budget_reached','usage_not_included']);
 const MAX_FRAGMENT_BYTES=4*1024*1024;
-const HARD_QUOTA_MESSAGE=/You(?:'|\u2019)ve hit your usage limit/i;
+const HARD_QUOTA_MESSAGE=/(?:You(?:'|\u2019)ve hit your usage limit|(?:your )?account has reached the usage limit|Quota exceeded\.\s*Check your plan and billing details|has reached its spend limit)/i;
+const TRANSIENT_OVERLOAD_CODES=new Set(['server_is_overloaded','server_overloaded','overloaded_error',
+  'overloaded','model_overloaded','engine_overloaded','engineoverloaded','capacity_exceeded',
+  'model_at_capacity','policy_capacity_unavailable','rate_limit_exceeded','rate_limit_error',
+  'rate_limit_reached','request_rate_limit_exceeded','too_many_requests','temporarily_unavailable',
+  'service_unavailable','service_unavailable_error','resource_exhausted','upstream_overloaded']);
+const TRANSIENT_OVERLOAD_MESSAGE=/\b(?:too many requests|(?:request )?rate limit (?:reached|exceeded)|rate limited|(?:our )?servers are currently overloaded|server (?:is )?overloaded|temporarily overloaded|(?:selected |the |this )?model is (?:currently )?at capacity|policy-restricted capacity is unavailable|(?:experiencing )?high demand(?: for this model)?)\b/i;
+const WS_OUTPUT_EVENT=/"type"\s*:\s*"response\.(?:output_item\.|content_part\.|output_text\.|function_call_arguments\.|custom_tool_call_input\.|audio\.)/;
+const WS_INSPECT_EVENT=/"type"\s*:\s*"(?:error|response\.(?:created|completed|done|failed|incomplete))"/;
 const NON_RETRYABLE_TRANSPORT_CODES=new Set(['ECONNREFUSED','ENOTFOUND','EACCES','EINVAL']);
 const NON_RETRYABLE_TRANSPORT_PREFIX=/^(?:ERR_INVALID_|CERT_|ERR_TLS_CERT_|UNABLE_TO_VERIFY_|DEPTH_ZERO_SELF_SIGNED|SELF_SIGNED_CERT|HOSTNAME_MISMATCH)/;
 const RETRYABLE_TRANSPORT_CODES=new Set(['ECONNRESET','EPIPE','ETIMEDOUT','ECONNABORTED','UND_ERR_SOCKET']);
@@ -49,15 +60,72 @@ function sourceText(bodyText){
   return '';
 }
 
+function hasHeader(headers,wanted){
+  if(!headers||typeof headers!=='object'||Array.isArray(headers))return false;
+  const lower=wanted.toLowerCase();
+  return Object.keys(headers).some(key=>key.toLowerCase()===lower&&headers[key]!==undefined&&
+    headers[key]!==null&&String(headers[key]).trim()!=='');
+}
+
+function extractNumericStatus(...candidates){
+  for(const value of candidates){
+    if(Number.isInteger(value)&&value>=100&&value<=599)return value;
+  }
+  return null;
+}
+
 export function isHardQuotaExhausted(bodyText,parsedJson){
   const text=sourceText(bodyText);
   let parsed=parsedJson;
   if(!parsed&&text)parsed=parseJson(text);
-  const codes=[parsed?.code,parsed?.type,parsed?.error?.code,parsed?.error?.type]
+  const inner=parsed?.error&&typeof parsed.error==='object'?parsed.error:null;
+  const respErr=parsed?.response?.error&&typeof parsed.response.error==='object'?parsed.response.error:null;
+  const codes=[parsed?.code,parsed?.type,inner?.code,inner?.type,respErr?.code,respErr?.type]
     .filter(value=>typeof value==='string').map(value=>value.toLowerCase());
   if(codes.some(value=>HARD_QUOTA_CODES.has(value)))return true;
-  return [text,parsed?.message,parsed?.error?.message]
+  return [text,parsed?.message,inner?.message,respErr?.message]
     .some(value=>typeof value==='string'&&HARD_QUOTA_MESSAGE.test(value));
+}
+
+export function isTransientOverloadOrRateLimit(bodyText,parsedJson,{httpStatus=null,headers=null}={}){
+  const text=sourceText(bodyText);
+  let parsed=parsedJson;
+  if(!parsed&&text)parsed=parseJson(text);
+  const inner=parsed?.error&&typeof parsed.error==='object'?parsed.error:null;
+  const respErr=parsed?.response?.error&&typeof parsed.response.error==='object'?parsed.response.error:null;
+  const topType=typeof parsed?.type==='string'&&parsed.type!=='error'&&parsed.type!=='response.failed'?parsed.type:null;
+  const codes=[parsed?.code,topType,inner?.code,inner?.type,respErr?.code,respErr?.type]
+    .filter(value=>typeof value==='string').map(value=>value.toLowerCase());
+  if(codes.some(value=>TRANSIENT_OVERLOAD_CODES.has(value)))return true;
+  if([parsed?.status,inner?.status,respErr?.status].some(value=>typeof value==='string'&&value.trim()==='429'))
+    return true;
+  const messages=[parsed?.message,inner?.message,respErr?.message,typeof parsed?.error==='string'?parsed.error:null];
+  if(messages.some(value=>typeof value==='string'&&TRANSIENT_OVERLOAD_MESSAGE.test(value)))return true;
+  if(!parsed&&text&&TRANSIENT_OVERLOAD_MESSAGE.test(text))return true;
+  if(httpStatus===529)return true;
+  if(httpStatus===503&&(hasHeader(headers,'retry-after')||hasHeader(parsed?.headers,'retry-after')||
+    hasHeader(inner?.headers,'retry-after')||hasHeader(respErr?.headers,'retry-after')))return true;
+  return false;
+}
+
+function classifyRejection({text='',parsed=null,transportStatus=null,headers=null}={}){
+  const inner=parsed?.error&&typeof parsed.error==='object'?parsed.error:null;
+  const respErr=parsed?.response?.error&&typeof parsed.response.error==='object'?parsed.response.error:null;
+  const httpStatus=extractNumericStatus(transportStatus,parsed?.status,inner?.status,respErr?.status);
+  const numeric429=transportStatus===429||parsed?.status===429||inner?.status===429||respErr?.status===429;
+  const hardQuota=isHardQuotaExhausted(text,parsed);
+  const transient=!hardQuota&&(numeric429||isTransientOverloadOrRateLimit(text,parsed,{httpStatus,headers}));
+  if(!hardQuota&&!numeric429&&!transient)return null;
+  const matchBranch=hardQuota?'hard_quota':numeric429?'status_429':'overload_classification';
+  const topType=typeof parsed?.type==='string'&&parsed.type!=='error'&&parsed.type!=='response.failed'?parsed.type:null;
+  return {
+    httpStatus,
+    hardQuota,
+    retrying:!hardQuota,
+    matchBranch,
+    rawErrorType:inner?.type??respErr?.type??topType??null,
+    rawErrorCode:inner?.code??respErr?.code??parsed?.code??null,
+  };
 }
 
 export function isRetryableTransportError(error){
@@ -101,25 +169,51 @@ export function encodeWebSocketFrame(payload,{fin=true,opcode=1}={}){
   return Buffer.concat([header,body]);
 }
 
-function rewriteTextPayload(payload,observe){
+function rewriteTextPayload(payload,observe,{sawOutput=false,onOutput=null}={}){
   const text=payload.toString('utf8');
-  if(!text.includes('429')||!text.includes('error')){
-    if(observe&&/"(?:response\.(?:created|completed|done|failed|incomplete)|error)"/.test(text))
-      observe(parseJson(text),null);
+  if(!WS_INSPECT_EVENT.test(text)){
+    if(onOutput&&WS_OUTPUT_EVENT.test(text))onOutput();
     return null;
   }
   const parsed=parseJson(text);
-  if(!parsed||parsed.type!=='error'||!(parsed.status===429||parsed.error?.status===429)){
+  if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))return null;
+  if(onOutput&&typeof parsed.type==='string'&&
+    /^response\.(?:output_item\.|content_part\.|output_text\.|function_call_arguments\.|custom_tool_call_input\.|audio\.)/.test(parsed.type)){
+    onOutput();
+    return null;
+  }
+  if(parsed.type!=='error'&&parsed.type!=='response.failed'){
     observe?.(parsed,null);
     return null;
   }
-  const hardQuota=isHardQuotaExhausted(text,parsed);
-  observe?.(parsed,text,hardQuota);
-  if(hardQuota){
+  const classification=classifyRejection({text,parsed});
+  if(!classification){
+    observe?.(parsed,null);
+    return null;
+  }
+  const existingRetryHeader=hasHeader(parsed.headers,'retry-after')||
+    hasHeader(parsed.error?.headers,'retry-after')||
+    hasHeader(parsed.response?.error?.headers,'retry-after');
+  const canRewriteRetry=!classification.hardQuota&&
+    (parsed.type==='error'?(!sawOutput||existingRetryHeader):!sawOutput);
+  const retrying=!classification.hardQuota&&canRewriteRetry;
+  observe?.(parsed,text,{...classification,retrying,frameType:parsed.type});
+  if(classification.hardQuota){
     if(parsed.headers&&typeof parsed.headers==='object'&&!Array.isArray(parsed.headers))
       stripRetryAfter(parsed.headers);
     if(parsed.error?.headers&&typeof parsed.error.headers==='object'&&!Array.isArray(parsed.error.headers))
       stripRetryAfter(parsed.error.headers);
+    if(parsed.response?.headers&&typeof parsed.response.headers==='object'&&!Array.isArray(parsed.response.headers))
+      stripRetryAfter(parsed.response.headers);
+    if(parsed.response?.error?.headers&&typeof parsed.response.error.headers==='object'&&!Array.isArray(parsed.response.error.headers))
+      stripRetryAfter(parsed.response.error.headers);
+    return Buffer.from(JSON.stringify(parsed),'utf8');
+  }
+  if(!canRewriteRetry)return null;
+  if(parsed.type==='response.failed'){
+    if(parsed.response?.error&&typeof parsed.response.error==='object'&&!Array.isArray(parsed.response.error))
+      parsed.response.error.headers=retryAfterZero(parsed.response.error.headers);
+    parsed.headers=retryAfterZero(parsed.headers);
   }else{
     if(parsed.error&&typeof parsed.error==='object'&&!Array.isArray(parsed.error))
       parsed.error.headers=retryAfterZero(parsed.error.headers);
@@ -402,7 +496,8 @@ export async function startCodexLoopbackProxy(options={}){
       const {upstreamReq,upstreamRes}=issued;
       currentUpstreamReq=upstreamReq;
       currentUpstreamRes=upstreamRes;
-      if(upstreamRes.statusCode!==429){
+      const inspectableStatus=upstreamRes.statusCode===429||upstreamRes.statusCode===503||upstreamRes.statusCode===529;
+      if(!inspectableStatus){
         if(downstreamAborted){upstreamRes.destroy();return;}
         upstreamRes.on('error',()=>{if(!res.destroyed)res.destroy();});
         try{res.writeHead(upstreamRes.statusCode,upstreamRes.headers);}catch{
@@ -419,7 +514,12 @@ export async function startCodexLoopbackProxy(options={}){
         return;
       }
       upstreamRes.on('error',()=>{});
-      if(observation)observation.responseHeaders=upstreamRes.headers;
+      if(observation&&(upstreamRes.statusCode===429||upstreamRes.statusCode===529||
+        (upstreamRes.statusCode===503&&hasHeader(upstreamRes.headers,'retry-after')))){
+        observation.responseHeaders=upstreamRes.headers;
+        observation.responseStatus=upstreamRes.statusCode;
+        observation.responseMatchBranch=upstreamRes.statusCode===429?'status_429':'overload_classification';
+      }
       let rawBody,incomplete=false;
       try{rawBody=await readResponseBody(upstreamRes);}catch{
         if(downstreamAborted)return;
@@ -430,9 +530,27 @@ export async function startCodexLoopbackProxy(options={}){
       const decoded=decodeBodyForInspection(rawBody,upstreamRes.headers['content-encoding']);
       const text=decoded.toString('utf8');
       const parsed=parseJson(text);
-      const hardQuota=isHardQuotaExhausted(text,parsed);
+      const classification=classifyRejection({text,parsed,transportStatus:upstreamRes.statusCode,
+        headers:upstreamRes.headers});
+      if(!classification){
+        if(observation){
+          observation.responseHeaders=null;
+          observation.responseStatus=null;
+          observation.responseMatchBranch=null;
+        }
+        telemetry?.finish(observation,'failed');
+        const outHeaders={...upstreamRes.headers};
+        removeHeader(outHeaders,'transfer-encoding');
+        outHeaders['content-length']=String(rawBody.length);
+        if(res.destroyed)return;
+        res.writeHead(upstreamRes.statusCode,outHeaders);res.end(rawBody);
+        return;
+      }
+      const hardQuota=classification.hardQuota;
       const retrying=!hardQuota&&retryCount<maxHttp429Retries;
-      telemetry?.reject(observation,{text,parsed,hardQuota,retrying,incomplete});
+      telemetry?.reject(observation,{text,parsed,hardQuota,retrying,incomplete,headers:upstreamRes.headers,
+        frameType:null,httpStatus:classification.httpStatus,errorType:classification.rawErrorType,
+        errorCode:classification.rawErrorCode,matchBranch:classification.matchBranch});
       if(retrying){
         upstreamReq.on('error',()=>{});
         try{upstreamRes.socket?.destroy();}catch{}
@@ -449,7 +567,7 @@ export async function startCodexLoopbackProxy(options={}){
       removeHeader(outHeaders,'transfer-encoding');
       outHeaders['content-length']=String(rawBody.length);
       if(res.destroyed)return;
-      res.writeHead(429,outHeaders);res.end(rawBody);
+      res.writeHead(upstreamRes.statusCode,outHeaders);res.end(rawBody);
       return;
     }
   }
@@ -476,8 +594,12 @@ export async function startCodexLoopbackProxy(options={}){
       upstreamReq=transport.request(upstreamOptions(upstreamOrigin,req,
         upstreamWebSocketHeaders(req,upstreamOrigin)),upstreamRes=>{
         handled=true;
-        if(upgradeObservation&&upstreamRes.statusCode===429)
+        if(upgradeObservation&&(upstreamRes.statusCode===429||upstreamRes.statusCode===529||
+          (upstreamRes.statusCode===503&&hasHeader(upstreamRes.headers,'retry-after')))){
           upgradeObservation.responseHeaders=upstreamRes.headers;
+          upgradeObservation.responseStatus=upstreamRes.statusCode;
+          upgradeObservation.responseMatchBranch=upstreamRes.statusCode===429?'status_429':'overload_classification';
+        }
         const chunks=[];
         upstreamRes.on('data',chunk=>chunks.push(Buffer.from(chunk)));
         upstreamRes.on('error',fail);
@@ -486,16 +608,29 @@ export async function startCodexLoopbackProxy(options={}){
           const body=Buffer.concat(chunks);
           const outHeaders={...upstreamRes.headers};
           removeHeader(outHeaders,'transfer-encoding');
-          if(upstreamRes.statusCode===429){
-            const decoded=decodeBodyForInspection(body,upstreamRes.headers['content-encoding']);
-            const text=decoded.toString('utf8');
-            const parsed=parseJson(text);
-            const hardQuota=isHardQuotaExhausted(text,parsed);
-            telemetry?.reject(upgradeObservation,{text,parsed,hardQuota,retrying:!hardQuota});
+          const inspectable=upstreamRes.statusCode===429||upstreamRes.statusCode===503||upstreamRes.statusCode===529;
+          const decoded=inspectable?decodeBodyForInspection(body,upstreamRes.headers['content-encoding']):null;
+          const text=decoded?decoded.toString('utf8'):'';
+          const parsed=inspectable?parseJson(text):null;
+          const classification=inspectable?classifyRejection({text,parsed,transportStatus:upstreamRes.statusCode,
+            headers:upstreamRes.headers}):null;
+          if(classification){
+            const hardQuota=classification.hardQuota;
+            telemetry?.reject(upgradeObservation,{text,parsed,hardQuota,retrying:!hardQuota,
+              headers:upstreamRes.headers,frameType:null,httpStatus:classification.httpStatus,
+              errorType:classification.rawErrorType,errorCode:classification.rawErrorCode,
+              matchBranch:classification.matchBranch});
             telemetry?.finish(upgradeObservation,hardQuota?'hard_quota':'ended',{keepPending:!hardQuota});
             removeHeader(outHeaders,'retry-after');
             if(!hardQuota)outHeaders['retry-after']='0';
-          }else telemetry?.finish(upgradeObservation,'failed');
+          }else{
+            if(upgradeObservation){
+              upgradeObservation.responseHeaders=null;
+              upgradeObservation.responseStatus=null;
+              upgradeObservation.responseMatchBranch=null;
+            }
+            telemetry?.finish(upgradeObservation,'failed');
+          }
           outHeaders['content-length']=String(body.length);
           const response=rawHttpResponse(upstreamRes.statusCode,upstreamRes.statusMessage,outHeaders,body);
           clientSocket.end(response);
@@ -510,11 +645,14 @@ export async function startCodexLoopbackProxy(options={}){
         socket.once('close',()=>upstreamSockets.delete(socket));
         clientSocket.setNoDelay(true);socket.setNoDelay(true);
         clientSocket.write(rawSwitchingProtocols(upstreamRes.rawHeaders));
-        const outbound=telemetry?new WebSocketFrameTransformer(()=>{},payload=>{
+        let frameSawOutput=false;
+        const outbound=new WebSocketFrameTransformer(()=>{},payload=>{
           const text=payload.toString('utf8');
           if(!text.includes('"response.create"'))return null;
           const message=parseJson(text);
           if(message?.type!=='response.create')return null;
+          frameSawOutput=false;
+          if(!telemetry)return null;
           const identity=requestIdentity({},message.client_metadata);
           frameIdentity={...identity,thread_id:identity.thread_id??boundIdentity.thread_id,
             turn_id:identity.turn_id??(!sawClientSample?boundIdentity.turn_id:null),
@@ -524,39 +662,48 @@ export async function startCodexLoopbackProxy(options={}){
           telemetry.finish(frameObservation,'ended');
           frameObservation=telemetry.begin('websocket','frame',frameIdentity);
           return null;
-        },true):null;
-        if(outbound){
-          const observeClient=chunk=>{
-            try{outbound.push(chunk);}catch{clientSocket.off('data',observeClient);}
-          };
-          observeClient(clientHead);
-          clientSocket.on('data',observeClient);
-        }
+        },true);
+        const observeClient=chunk=>{
+          try{outbound.push(chunk);}catch{clientSocket.off('data',observeClient);}
+        };
+        observeClient(clientHead);
+        clientSocket.on('data',observeClient);
         if(clientHead?.length)socket.write(clientHead);
         let waitingDrain=false;
-        const observeServer=telemetry?(parsed,errorText,hardQuota)=>{
+        const observeServer=(parsed,errorText,info)=>{
           if(errorText!==null){
+            frameSawOutput=false;
+            if(!telemetry)return;
             frameObservation??=telemetry.begin('websocket','frame',frameIdentity,{timing:false});
-            telemetry.reject(frameObservation,{text:errorText,parsed,hardQuota,retrying:!hardQuota});
-            telemetry.finish(frameObservation,hardQuota?'hard_quota':'ended',{keepPending:!hardQuota});
+            telemetry.reject(frameObservation,{text:errorText,parsed,hardQuota:info.hardQuota,
+              retrying:info.retrying,frameType:info.frameType,httpStatus:info.httpStatus,
+              errorType:info.rawErrorType,errorCode:info.rawErrorCode,matchBranch:info.matchBranch});
+            telemetry.finish(frameObservation,info.hardQuota?'hard_quota':info.retrying?'ended':'failed',
+              {keepPending:info.retrying});
             frameObservation=null;
-          }else if(frameObservation&&parsed?.type==='response.created'){
-            frameObservation.accepted??=performance.now();
-          }else if(frameObservation&&completedWebSocketSampling(parsed)){
-            frameObservation.accepted??=performance.now();
-            telemetry.finish(frameObservation,prewarm?'ended':'recovered',{samplingComplete:!prewarm,keepPending:prewarm});
-            frameObservation=null;
-          }else if(frameObservation&&['response.completed','response.done','response.failed','response.incomplete','error'].includes(parsed?.type)){
-            telemetry.finish(frameObservation,'failed',{keepPending:true});
-            frameObservation=null;
+          }else if(parsed?.type==='response.created'){
+            if(frameObservation)frameObservation.accepted??=performance.now();
+          }else if(completedWebSocketSampling(parsed)){
+            frameSawOutput=false;
+            if(frameObservation){
+              frameObservation.accepted??=performance.now();
+              telemetry.finish(frameObservation,prewarm?'ended':'recovered',{samplingComplete:!prewarm,keepPending:prewarm});
+              frameObservation=null;
+            }
+          }else if(['response.completed','response.done','response.failed','response.incomplete','error'].includes(parsed?.type)){
+            frameSawOutput=false;
+            if(frameObservation){
+              telemetry.finish(frameObservation,'failed',{keepPending:true});
+              frameObservation=null;
+            }
           }
-        }:null;
+        };
         const transformer=new WebSocketFrameTransformer(chunk=>{
           if(clientSocket.destroyed)return;
           if(clientSocket.write(chunk)||waitingDrain)return;
           waitingDrain=true;socket.pause();
           clientSocket.once('drain',()=>{waitingDrain=false;if(!socket.destroyed)socket.resume();});
-        },observeServer?payload=>rewriteTextPayload(payload,observeServer):undefined);
+        },payload=>rewriteTextPayload(payload,observeServer,{sawOutput:frameSawOutput,onOutput:()=>{frameSawOutput=true;}}));
         const feed=chunk=>{
           try{transformer.push(chunk);}catch{fail();}
         };

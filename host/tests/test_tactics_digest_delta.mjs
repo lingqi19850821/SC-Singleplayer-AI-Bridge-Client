@@ -61,6 +61,27 @@ test('delta keeps interval threats, handles removed sections, and recovery with 
   send({...message([]),type:'role_recovery'});
   assert.equal(send(digest(row)).update,'replace');
 });
+test('fighter counts remain self-contained on deltas, clear on loss and do not leak into recovery',()=>{
+  const state=new PlayerInformationState();
+  const row={run_ref:'run',action_seq:10,enemy_observed:{total:0,groups:[],currently_observed:true},
+    own_summary:{total:3,unlearned_names:['Marine']},resources:{minerals:400,gas:15},own_groups:[]};
+  const groups={enemy:{count:2,cells:[1],cell_counts:[2,0,0,0,0,0,0,0,0],trend:'E'}};
+  const current={viewport_interceptors:{observed_tick_ms:77,groups},recent_interceptors:{allied:65}};
+  function send(payload){
+    const task=state.prepare(JSON.stringify([digest(payload)]));
+    const output=JSON.parse(compactInformationForModel(task.text,state))[0].records[0];
+    task.commit();return output;
+  }
+  send({...row,...current});
+  const later=send({...row,...current,action_seq:11});
+  assert.equal(later.update,'delta');
+  assert.deepEqual(later.result.viewport_interceptors,current.viewport_interceptors);
+  assert.deepEqual(later.result.recent_interceptors,current.recent_interceptors);
+  assert.doesNotMatch(JSON.stringify(state.recoveryMessage()),/viewport_interceptors|recent_interceptors/);
+  const gone=send({...row,action_seq:12});
+  assert.deepEqual(gone.result.clear.sort(),['recent_interceptors','viewport_interceptors']);
+});
+
 test('only the accepted start/steer drains a staged digest, rejection and late retirement keep it pending',async()=>{
   for(const mode of ['reject','retire','accept']){
     const d=new TacticsMacroDigest();

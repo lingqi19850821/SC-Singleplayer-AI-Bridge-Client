@@ -678,12 +678,33 @@ export class SessionSupervisor {
     const previousLoad=this.currentExecution();
     const recoverRetiredLoad=previousLoad?.tactical_action==='load'&&previousLoad.id===args.execution_id&&
       this.executionOwnsCu()&&this.phase==='player_control';
+    const playerLoad=previousLoad?.lifecycle_action==='load_save'&&previousLoad.id===args.execution_id&&
+      source===previousLoad.source&&this.executionOwnsCu()&&this.phase==='player_control'&&
+      !this.runRef&&!this.observedExecution(previousLoad);
     if(this.currentDefeatRecovery())return bad('defeat_recovery_already_active');
-    if(outcome==='defeat'&&args.scene!==undefined&&!['defeat_dialog','defeat_score'].includes(args.scene))
+    if(outcome==='defeat'&&(playerLoad||args.scene!==undefined)&&!['defeat_dialog','defeat_score'].includes(args.scene))
       return bad('actual_defeat_scene_required');
     if(probe)probe.consumed=true;
     if(args.event!=='outcome_failed')this.usedImages.add(receipt.id);
     if(outcome==='defeat'){
+      // A player load already owns CU and has retired the old worker. Crossing
+      // a results screen must not replace its target or start another review.
+      if(playerLoad)return this.queueControlOperation(async()=>{
+        const current=()=>this.currentExecution()===previousLoad&&this.executionOwnsCu()&&
+          this.current(token,['player_control'])&&!this.stopped;
+        const latest=await this.cu.status();
+        const image=latest.lastImageReceipt??latest.lastObservation??latest.last_observation;
+        if(!current()||this.currentDefeatRecovery()||latest.episodeId!==this.episodeId||
+            latest.generation!==cu.generation||latest.state!=='ready'||latest.admission!==true||
+            image?.id!==receipt.id)return bad('superseded_defeat_recovery');
+        const recovery={id:randomUUID(),execution:previousLoad,playerLoad:true,
+          firstScene:args.scene,stage:'player_load',briefing:this.briefing,decision:null};
+        this.defeatRecovery=recovery;
+        await this.stamp('defeat_recovery_started',{recovery_id:recovery.id,source:'player_load',
+          execution_id:previousLoad.id,scene:args.scene,observation_id:receipt.id});
+        if(!current()||this.currentDefeatRecovery()!==recovery)return bad('superseded_defeat_recovery');
+        return this.grantDefeatScene(recovery);
+      },()=>this.currentPlayerSource(source)&&this.current(token,['player_control']));
       this.signalTerminalExperience('defeat');
       if(recoverRetiredLoad||(probe&&nonempty(this.runRef)))
         return this.queueControlOperation(()=>this.startDefeatRecovery({scene:args.scene,
@@ -754,7 +775,7 @@ export class SessionSupervisor {
     if(!nonempty(recovery_id))return bad('invalid_defeat_recovery_decision');
     const recovery=this.currentDefeatRecovery(recovery_id);
     if(!recovery||['blocked','handoff'].includes(recovery.stage))return bad('stale_defeat_recovery');
-    if(recovery.decision||recovery.playerRestart)return bad('defeat_recovery_already_decided');
+    if(recovery.decision||recovery.playerRestart||recovery.playerLoad)return bad('defeat_recovery_already_decided');
     if(!['restart','load'].includes(decision)||(decision==='load'?!nonempty(save_name):
       save_name!==undefined||profile_name!==undefined))return bad('invalid_defeat_recovery_decision');
     recovery.decision={decision,...(decision==='load'?{save_name,profile_name}:{})};
@@ -768,6 +789,14 @@ export class SessionSupervisor {
       if(result?.status==='failed')return result;
     }
     return {status:'accepted',recovery_id,decision};
+  }
+  grantDefeatScene(recovery){
+    const atScore=recovery.firstScene==='defeat_score';
+    recovery.stage=atScore?'await_restart':'await_score';
+    if(!recovery.playerLoad&&!recovery.decision)this.requestDefeatRecoveryDecision(recovery);
+    return this.grantDefeatRecovery(recovery,atScore?'defeat_recovery_restart':'defeat_recovery_acknowledge',atScore?
+      '重新取图核对 Defeat! 计分板，只点右下角 OK 一次。取得重开新图后报告 defeat_recovery_observed(scene=restart_tips 或 restart_gameplay,input_confirmed=true)。':
+      '重新取图。若失败框仍在，只点本框 OK 一次，确认后用计分板新图报告 defeat_recovery_observed(scene=defeat_score,input_confirmed=true)。若点击前已是 Defeat! 计分板，直接用该新图报告同一事件和场景，input_confirmed=false。不要补点已消失的按钮。计分板 OK 等下一步授权。');
   }
   async grantDefeatRecovery(recovery,authorization,instruction){
     const stage=recovery.stage;
@@ -813,12 +842,15 @@ export class SessionSupervisor {
   }
   async defeatRecoveryObservation(args,execution,receipt){
     const recovery=this.currentDefeatRecovery();
-    if(!recovery||this.phase!=='player_control'||receipt.id===execution.previousImageId||
-      args.input_confirmed!==true)return bad('defeat_recovery_current_confirmed_input_required');
+    const scoreAlreadyVisible=recovery?.stage==='await_score'&&args.event==='defeat_recovery_observed'&&
+      args.scene==='defeat_score'&&args.input_confirmed===false;
+    if(!recovery||recovery.execution!==execution||this.phase!=='player_control'||receipt.id===execution.previousImageId||
+      (!scoreAlreadyVisible&&args.input_confirmed!==true))return bad('defeat_recovery_current_confirmed_input_required');
     const {stage}=recovery,{scene,event}=args;
     const step=async(next,boundary)=>{
       recovery.stage=next;this.usedImages.add(receipt.id);
-      await this.stamp(boundary,{recovery_id:recovery.id,execution_id:execution.id,scene,observation_id:receipt.id});
+      await this.stamp(boundary,{recovery_id:recovery.id,execution_id:execution.id,scene,observation_id:receipt.id,
+        input_confirmed:args.input_confirmed});
     };
     if(stage==='player_restart_recheck'&&event==='defeat_recovery_observed'&&
         ['restart_gameplay','restart_tips'].includes(scene)){
@@ -871,16 +903,23 @@ export class SessionSupervisor {
   }
   async advanceDefeatRecovery(recovery){
     if(recovery.stage!=='await_decision')return bad('stale_defeat_recovery_step');
-    if(!recovery.decision)return {status:'awaiting_tactical_decision',recovery_id:recovery.id,session:this.status()};
+    if(!recovery.playerLoad&&!recovery.decision)return {status:'awaiting_tactical_decision',recovery_id:recovery.id,session:this.status()};
     const {scene,receipt,opening}=recovery.restart;
-    if(recovery.decision.decision==='restart'){
+    if(recovery.decision?.decision==='restart'){
       recovery.stage='handoff';
       return this.bindDefeatRecovery(recovery,scene,receipt,opening);
     }
     if(scene==='tips'){
       recovery.stage='await_interim_tips_close';
       return this.grantDefeatRecovery(recovery,'defeat_recovery_close_interim_tips',
-        '战术已决定读档。当前Tips属于临时重开。只关闭当前Tips，勿操作部队；取得新游戏画面后报告defeat_recovery_observed(scene=restart_gameplay)，等待本次读档导航授权。');
+        '当前Tips属于临时重开。只关闭当前Tips，勿操作部队；取得新游戏画面后报告defeat_recovery_observed(scene=restart_gameplay)，等待本次读档导航授权。');
+    }
+    if(recovery.playerLoad){
+      recovery.stage='resume_player_load';
+      const nav=await this.grantDefeatRecovery(recovery,'load_save_navigation',
+        '现在继续同一个玩家读档任务。当前是临时重开局面，尚未读档。用原 execution_id 打开 Game Menu → Load Game，核对玩家档案及原任务指定的存档。只有目标档实际载入后才取新图报告 game_loaded，按玩家要求继续或保持暂停。');
+      if(nav.status==='control_authorized'&&this.currentDefeatRecovery()===recovery)this.defeatRecovery=null;
+      return nav;
     }
     recovery.stage='load_select';
     return this.grantDefeatRecovery(recovery,'defeat_recovery_load_save',
@@ -1018,7 +1057,7 @@ export class SessionSupervisor {
     if(execution.restart&&!(this.phase==='awaiting_tips_close'&&
       ['tips_dismissed','playing_observed'].includes(event)))
       return bad('unexpected_restart_mission_observation');
-    if(execution.source.kind==='defeat_recovery'&&this.defeatRecovery?.stage!=='handoff'){
+    if(this.defeatRecovery?.execution===execution&&this.defeatRecovery.stage!=='handoff'){
       const token=this.operationToken();
       return this.queueControlOperation(async()=>{
         const latest=await this.cu.status(),image=latest.lastImageReceipt??latest.lastObservation??latest.last_observation;
@@ -1490,6 +1529,7 @@ export class SessionSupervisor {
       }
     }
     if(continuing){
+      if(this.currentDefeatRecovery()?.playerLoad)return bad('player_load_crossing_defeat');
       if(execution.lifecycle_action==='restart_mission')return bad('restart_mission_handoff_is_host_owned');
       if(this.pendingRestartAfterPlayerLoad(execution))return bad('restart_mission_pending_after_load');
       const unchanged=!['task_text','goal_effect','notify_roles','notification_text','allow_start','lifecycle_action'].some(
@@ -2209,14 +2249,7 @@ export class SessionSupervisor {
       if(!this.currentExecution(execution.id)||!this.current(token,['player_control']))return bad(superseded);
       if(restart)return await this.grantMissionRestart(execution,'navigate','restart_mission_navigation',
         '这是已开始的本关从头重开。只重开当前关，不载入存档或开始下一关。先取当前新图。确认实际局内画面后，打开 Game Menu（若已打开则保持），按当前画面进入 End Mission 子菜单以找到 Restart Mission。看到 Restart Mission 按钮时先不要点，取得新图并报告 restart_mission_observed(scene=restart_menu)，等宿主授权。若本关已败，用同一专用事件报告当前新图的 defeat_dialog 或 defeat_score 并等宿主授权。若不确定画面或输入结果，停止点击并报告 restart_mission_failed。');
-      if(recovery){
-        const atScore=recovery.firstScene==='defeat_score';
-        recovery.stage=atScore?'await_restart':'await_score';
-        if(!recovery.decision)this.requestDefeatRecoveryDecision(recovery);
-        return this.grantDefeatRecovery(recovery,atScore?'defeat_recovery_restart':'defeat_recovery_acknowledge',atScore?
-          '重新取图核对Defeat!计分板，只点右下角OK一次，游戏随即重开本关。取得新图后报告defeat_recovery_observed(scene=restart_tips或restart_gameplay,input_confirmed=true)。':
-          '重新取图核对You failed to achieve victory!失败弹框，只点本框OK一次。取得Defeat!计分板的新图后报告defeat_recovery_observed(scene=defeat_score,input_confirmed=true)。第二个OK要等新的授权。');
-      }
+      if(recovery)return this.grantDefeatScene(recovery);
       const delivered=await this.deliver('interaction',[{type:'host_session_phase',...this.status(),...this.executionPublic(execution),
         authorization:'load_save_navigation',cu_generation:this.cuGeneration,
          ...(tacticalLoad?{tactical_action:'load',save_name:execution.tactical_save_name,
@@ -2367,7 +2400,7 @@ export class SessionSupervisor {
     const defeat=stage==='navigate'&&['defeat_dialog','defeat_score'].includes(scene);
     const menu=stage==='navigate'&&scene==='restart_menu';
     const confirmation=stage==='select'&&scene==='restart_confirmation'&&clicked;
-    const score=stage==='defeat_dialog'&&scene==='defeat_score'&&clicked;
+    const score=stage==='defeat_dialog'&&scene==='defeat_score'&&(clicked||args.input_confirmed===false);
     const loaded=['select','confirm','defeat_score'].includes(stage)&&['restart_tips','restart_gameplay'].includes(scene)&&clicked;
     if(!defeat&&!menu&&!confirmation&&!score&&!loaded)return bad('restart_mission_expected_transition_unconfirmed');
     const gameScene=scene==='restart_tips'?'tips':'gameplay';
@@ -2375,14 +2408,15 @@ export class SessionSupervisor {
     if(opening.error)return opening.error;
     execution.restart.click=receipt.confirmed_click_id;
     this.usedImages.add(receipt.id);
-    await this.stamp('restart_mission_scene_verified',{...this.executionPublic(execution),scene,observation_id:receipt.id});
+    await this.stamp('restart_mission_scene_verified',{...this.executionPublic(execution),scene,observation_id:receipt.id,
+      ...(score?{input_confirmed:clicked}:{})});
     if(this.currentExecution(execution.id)!==execution)return bad('superseded_restart_mission');
     if(menu)return this.grantMissionRestart(execution,'select','restart_mission_select',
       '重新取图核对 Restart Mission 仍是当前可见按钮，只点一次。若出现实际重开确认框，用新图报告 restart_mission_observed(scene=restart_confirmation,input_confirmed=true)。若直接开启同关，用新图确认新 Tips 或本关初始局面后报告 restart_mission_observed(scene=restart_tips 或 restart_gameplay,input_confirmed=true)。');
     if(confirmation)return this.grantMissionRestart(execution,'confirm','restart_mission_confirm',
       '重新取图核对仍在本关 Restart Mission 确认框，只点击确认一次。实际进入新局后，以新图报告 restart_mission_observed(scene=restart_tips 或 restart_gameplay,input_confirmed=true)。无 Tips 时必须确认已从本关的初始局面开始。等待 API 接管，不自行关闭新 Tips、不载入存档。');
     if(defeat&&scene==='defeat_dialog')return this.grantMissionRestart(execution,'defeat_dialog','restart_mission_acknowledge_defeat',
-      '重新取图确认失败框，只点击 OK 一次。看到 Defeat! 计分板后报告 restart_mission_observed(scene=defeat_score,input_confirmed=true)，等待下一步授权。');
+      '重新取图。失败框仍在才点 OK 一次，确认后用计分板新图报告 restart_mission_observed(scene=defeat_score,input_confirmed=true)。若点击前已是 Defeat! 计分板，直接用新图报告同一事件和场景，input_confirmed=false。等待下一步授权。');
     if(defeat||score)return this.grantMissionRestart(execution,'defeat_score','restart_mission_confirm_defeat_score',
       '重新取图确认 Defeat! 计分板，只点击右下角 OK 一次，游戏会重开本关。确认已进入新局后用新图报告 restart_mission_observed(scene=restart_tips 或 restart_gameplay,input_confirmed=true)。等待 API 接管，不自行关闭新 Tips。');
     execution.restart.stage='handoff';execution.restart.completed=true;

@@ -84,8 +84,91 @@ def localize(source):
     return source
 
 
+def localize_review(body, parts):
+    """Localize Host status phrases only. Retain the Host text on version mismatch."""
+    if _language == "zh-Hans" or not isinstance(body, str) or not isinstance(parts, list) or not parts:
+        return body
+    original, rendered = [], []
+    for part in parts:
+        if not isinstance(part, list) or len(part) not in (1, 2):
+            return body
+        phrase = part[0]
+        fields = part[1] if len(part) == 2 else {}
+        if not isinstance(phrase, str) or phrase not in REVIEW_TEXT or not isinstance(fields, dict):
+            return body
+        values = {}
+        for key, value in fields.items():
+            if (key == "episode" and isinstance(value, str)) or type(value) is int:
+                values[key] = value
+            elif isinstance(value, str) and value in CATALOG:
+                values[key] = translate(value)
+            else:
+                return body
+        try:
+            original.append(phrase.format(**fields))
+            rendered.append(translate(phrase).format(**values))
+        except (KeyError, TypeError, ValueError):
+            return body
+    return "".join(rendered).strip() if "".join(original) == body else body
+
+
 # Simplified Chinese source -> (English, Traditional Chinese)
+REVIEW_TEXT = {
+    "本局": ("This mission", "本局"),
+    "前一局": ("Previous mission", "上一局"),
+    "胜利": ("victory", "勝利"),
+    "失败": ("defeat", "失敗"),
+    "前一局（{outcome}，{episode}）": ("Previous mission ({outcome}, {episode})", "上一局（{outcome}，{episode}）"),
+    "已确认本局{outcome}。三个角色正在后台复盘并保存可复用经验，请暂勿关闭软件或游戏，结果确认后会再次通知。": (
+        "Mission result confirmed ({outcome}). All three roles are reviewing the mission and saving lessons. Keep the app and game open until the next update.",
+        "已確認本局{outcome}。三個角色正在背景復盤並儲存可重用的經驗，請暫勿關閉軟體或遊戲，結果確認後會再次通知。"),
+    "交流组和战术组": ("Interaction and Tactics", "交流組和戰術組"),
+    "交流组和操作组": ("Interaction and Operator", "交流組和操作組"),
+    "战术组和操作组": ("Tactics and Operator", "戰術組和操作組"),
+    "交流组已完成复盘，{waiting}仍在复盘并核对经验，请稍候。": (
+        "Interaction finished. Review and storage checks are still in progress for {waiting}. Please wait.",
+        "交流組已完成復盤，{waiting}仍在復盤並核對經驗，請稍候。"),
+    "{where}{role}{status}。{problem}。": ("{where} — {role} {status}. {problem}. ", "{where}{role}{status}。{problem}。"),
+    "{waiting}仍在复盘。": ("Review still in progress for {waiting}. ", "{waiting}仍在復盤。"),
+    "此时接管可能中断复盘。": ("Taking control now may interrupt the review.", "此時接管可能中斷復盤。"),
+    "复盘遇到问题": ("had a review problem", "復盤遇到問題"),
+    "这次写入缺少复盘编号，未保存，可在本回合补交": (
+        "This entry lacked the review ID and was not saved. The role can resubmit it in the same turn",
+        "這次寫入缺少復盤編號，未儲存，可在本回合補交"),
+    "先前的写入缺少复盘编号，尚未确认补交成功": (
+        "The earlier entry lacked the review ID. A corrected save has not been confirmed", "先前的寫入缺少復盤編號，尚未確認補交成功"),
+    "经验写入失败": ("An experience write failed", "經驗寫入失敗"),
+    "经验写入结果未确认": ("An experience write remains unconfirmed", "經驗寫入結果未確認"),
+    "经验读取失败": ("An experience read failed", "經驗讀取失敗"),
+    "复盘请求未能送达": ("The review request could not be delivered", "復盤請求未能送達"),
+    "该角色的会话已结束": ("The role’s session ended", "該角色的工作階段已結束"),
+    "角色不可用": ("The role is unavailable", "角色無法使用"),
+    "复盘回合未正常完成": ("The review turn ended prematurely", "復盤回合未正常完成"),
+    "已完成复盘": ("finished the review", "已完成復盤"),
+    "复盘失败": ("failed the review", "復盤失敗"),
+    "复盘中断": ("was interrupted during the review", "復盤中斷"),
+    "无法复盘": ("could not review the mission", "無法復盤"),
+    "复盘已完成，确认保存 {written} 项经验变更。": (
+        " — Review complete. Confirmed saves total {written}. ", "復盤已完成，確認儲存 {written} 項經驗變更。"),
+    "复盘已完成，没有新增或修改经验。": (
+        " — Review complete. No experience changes. ", "復盤已完成，沒有新增或修改經驗。"),
+    "复盘仅部分完成，确认保存 {written} 项经验变更。": (
+        " — Review partially complete. Confirmed saves total {written}. ", "復盤僅部分完成，確認儲存 {written} 項經驗變更。"),
+    "{failed} 项写入失败。": ("Failed writes · {failed}. ", "{failed} 項寫入失敗。"),
+    "{unknown} 项写入结果未确认。": ("Unconfirmed writes · {unknown}. ", "{unknown} 項寫入結果未確認。"),
+    "{role}{status}，已保存 {written} 项。": ("{role} {status}. Saved {written}. ", "{role}{status}，已儲存 {written} 項。"),
+    "有 {missing} 项因缺少复盘编号未保存，尚无补交成功回执。": (
+        "Missing review ID · {missing} rejected. No corrected save confirmed. ",
+        "有 {missing} 項因缺少復盤編號未儲存，尚無補交成功回執。"),
+    "{problem}。": ("{problem}. ", "{problem}。"),
+    "现在可以安全关闭，或进入下一关。": ("You can close safely or start the next mission.", "現在可以安全關閉，或進入下一關。"),
+    "现在可以安全关闭。": ("You can close safely now.", "現在可以安全關閉。"),
+    "现在可以进入下一关。": ("You can start the next mission now.", "現在可以進入下一關。"),
+}
+
+
 CATALOG = {
+    **REVIEW_TEXT,
     "【系统提示】{role}触发了 HTTP 429。": (
         "[System] {role} received HTTP 429.", "【系統提示】{role}觸發了 HTTP 429。"),
     "【系统提示】{role}的回复换行过多（{breaks} 个换行，{characters} 个正文字符）。": (

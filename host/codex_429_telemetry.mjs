@@ -9,12 +9,16 @@ const MAX_SAMPLE_EVENT_BYTES=4*1024*1024;
 const MAX_DECODER_QUEUE_BYTES=256*1024;
 const ID=/^[a-z\d][a-z\d_.:-]{0,127}$/i;
 const PRIVATE_VALUE=/^(?:sk[-_]|sess[-_]|eyJ)/i;
-const SAFE_ERROR_TYPES=new Set(['error','rate_limit_exceeded','rate_limit_error','rate_limit_reached',
-  'too_many_requests','requests','tokens','request_rate_limit_exceeded','server_overloaded','overloaded_error',
-  'capacity_exceeded','insufficient_quota','usage_limit_reached','usage_limit_exceeded',
-  'billing_hard_limit_reached','temporarily_unavailable','service_unavailable','resource_exhausted',
-  'server_error','invalid_request_error']);
-const ERROR_DIAGNOSTIC=/\b(?:too many requests|(?:request )?rate limit (?:reached|exceeded)|rate limited|temporarily overloaded|server (?:is )?overloaded|overloaded|(?:the |this )?model is currently at capacity|(?:experiencing )?high demand(?: for this model)?|you['’]ve hit your usage limit|(?:your )?account has reached the usage limit|tokens per min(?:ute)? \(TPM\)|requests per min(?:ute)? \(RPM\)|(?:limit|used|requested):? \d{1,12}|(?:please )?(?:try again|retry) in \d{1,12}(?:\.\d{1,6})?\s*(?:milliseconds?|seconds?|minutes?|hours?|ms|s|m|h)|transient|quota)(?=$|[^a-z\d_])/gi;
+const SAFE_ERROR_TYPES=new Set(['error','response.failed','rate_limit_exceeded','rate_limit_error','rate_limit_reached',
+  'too_many_requests','requests','tokens','request_rate_limit_exceeded','server_is_overloaded','server_overloaded',
+  'overloaded_error','overloaded','model_overloaded','engine_overloaded','engineoverloaded','capacity_exceeded',
+  'model_at_capacity','policy_capacity_unavailable','insufficient_quota','usage_limit_reached','usage_limit_exceeded',
+  'billing_hard_limit_reached','quota_exceeded','organization_usage_limit_exceeded','organization_spend_limit_exceeded',
+  'api_key_spend_limit_exceeded','project_spend_limit_exceeded','session_budget_exceeded','budget_reached',
+  'usage_not_included','temporarily_unavailable','service_unavailable','service_unavailable_error',
+  'resource_exhausted','upstream_overloaded','flex_unavailable','server_error','invalid_request_error']);
+const SAFE_RESPONSE_STATUSES=new Set(['failed','incomplete','cancelled','canceled','in_progress','completed']);
+const ERROR_DIAGNOSTIC=/\b(?:too many requests|(?:request )?rate limit (?:reached|exceeded)|rate limited|temporarily overloaded|(?:our )?servers are currently overloaded|server (?:is )?overloaded|overloaded|(?:selected |the |this )?model is (?:currently )?at capacity|policy-restricted capacity is unavailable|please try a different model|(?:experiencing )?high demand(?: for this model)?|you['’]ve hit your usage limit|(?:your )?account has reached the usage limit|quota exceeded|(?:has )?reached its spend limit|tokens per min(?:ute)? \(TPM\)|requests per min(?:ute)? \(RPM\)|(?:limit|used|requested):? \d{1,12}|(?:please )?(?:try again|retry) in \d{1,12}(?:\.\d{1,6})?\s*(?:milliseconds?|seconds?|minutes?|hours?|ms|s|m|h)|please try again later|transient|quota)(?=$|[^a-z\d_])/gi;
 const RETRY_AFTER=/^(?:\d{1,12}|[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT)$/;
 const COMPLETED=new Set(['response.completed','response.done']);
 const FAILED=new Set(['response.failed','response.incomplete','error']);
@@ -57,8 +61,19 @@ export function completedWebSocketSampling(event){
   return COMPLETED.has(event?.type)&&(status===undefined||status==='completed');
 }
 
-function errorHeaders(headers,inner){
-  const get=name=>header(headers,name)??header(inner,name);
+function safeErrorToken(value){
+  if(value===null||value===undefined)return null;
+  return typeof value==='string'&&SAFE_ERROR_TYPES.has(value.toLowerCase())?value:'[redacted]';
+}
+
+function errorHeaders(...sources){
+  const get=name=>{
+    for(const item of sources){
+      const found=header(item,name);
+      if(found!==undefined)return found;
+    }
+    return undefined;
+  };
   const retry=get('retry-after');
   const ray=get('cf-ray');
   return {
@@ -84,15 +99,21 @@ function redactErrorObject(original,nested=false){
   if(!original||typeof original!=='object'||Array.isArray(original))return output;
   for(const key of Object.keys(original)){
     const value=original[key];
-    if(key==='status'&&Number.isInteger(value))output[key]=value;
+    if(key==='status'&&(Number.isInteger(value)||value==='429'))output[key]=value;
     else if(key==='type'||key==='code'){
-      output[key]=value===null?null:SAFE_ERROR_TYPES.has(value)?value:'[redacted]';
+      output[key]=value===null?null:safeErrorToken(value);
     }else if(key==='message'){
       output[key]=redactMessage(value);
     }else if(key==='param'&&value===null)output[key]=value;
     else if(key==='error'&&!nested&&typeof value==='string')output[key]=redactMessage(value);
     else if(key==='error'&&!nested&&value&&typeof value==='object'&&!Array.isArray(value)){
       output[key]=redactErrorObject(value,true);
+    }else if(key==='response'&&!nested&&value&&typeof value==='object'&&!Array.isArray(value)){
+      const resp={};
+      if(typeof value.status==='string'&&SAFE_RESPONSE_STATUSES.has(value.status))resp.status=value.status;
+      if(value.error&&typeof value.error==='object'&&!Array.isArray(value.error))
+        resp.error=redactErrorObject(value.error,true);
+      output[key]=resp;
     }else if(key==='headers'){
       const metadata=errorHeaders(value);
       const retained={'retry-after':metadata.retry_after,'x-oai-request-id':metadata.upstream_request_id,
@@ -168,9 +189,12 @@ export function createRateLimitTelemetry(callback,getRequestContext){
   }
 
   function reject(observation,{text='',parsed=null,hardQuota=false,retrying=false,incomplete=false,
-    headers=observation?.responseHeaders}={}){
+    headers=observation?.responseHeaders,frameType=null,httpStatus=observation?.responseStatus??null,
+    errorType=null,errorCode=null,matchBranch=observation?.responseMatchBranch??null}={}){
     if(!observation||observation.closed)return;
     observation.responseHeaders=null;
+    observation.responseStatus=null;
+    observation.responseMatchBranch=null;
     const now=performance.now();
     const episode=episodeFor(observation,now);
     episode.count++;
@@ -181,7 +205,13 @@ export function createRateLimitTelemetry(callback,getRequestContext){
     emit({kind:'attempt',request_id:episode.request_id,...observation.identity,context:episode.context,transport:observation.transport,
       stage:observation.stage,attempt:episode.count,attempt_ms:duration,elapsed_ms:elapsed(episode.first,now),
       retrying,hard_quota:hardQuota,error_body_incomplete:incomplete,
-      ...errorHeaders(headers??parsed?.headers,parsed?.error?.headers),...redactError(text,parsed)});
+      frame_type:frameType===null?null:safeErrorToken(frameType),
+      http_status:Number.isInteger(httpStatus)?httpStatus:null,
+      error_type:safeErrorToken(errorType),
+      error_code:safeErrorToken(errorCode),
+      match_branch:typeof matchBranch==='string'?matchBranch:null,
+      ...errorHeaders(headers,parsed?.headers,parsed?.error?.headers,parsed?.response?.error?.headers),
+      ...redactError(text,parsed)});
   }
 
   function transportRetry(observation,{error=null,retrying=true}={}){

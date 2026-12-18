@@ -35,6 +35,16 @@ import {
 const REPOSITORY=resolve(import.meta.dirname,'..');
 const clone=value=>structuredClone(value);
 const rejected=reason=>({status:'rejected',reason,automatic_retry:false});
+const reviewRole={interaction:'交流组',tactics:'战术组',operator:'操作组'};
+const reviewStatus={completed:'已完成复盘',failed:'复盘失败',interrupted:'复盘中断',unavailable:'无法复盘'};
+const reviewProblem={write_failed:'经验写入失败',write_outcome_unconfirmed:'经验写入结果未确认',
+  review_thread_retired:'该角色的会话已结束',review_delivery_superseded:'复盘请求未能送达',
+  role_unavailable:'角色不可用',review_turn_incomplete:'复盘回合未正常完成',
+  read_failed:'经验读取失败',review_id_missing:'先前的写入缺少复盘编号，尚未确认补交成功'};
+const reviewCorrection='This write was rejected before storage. To correct it, keep the original operation, entry_id and content unchanged (keep omitted fields omitted). Add the exact review_id from the matching host_experience_finalize and scope:"global" in this same role turn. Never guess the ID. A different write cannot correct the rejected one. Never replay an unknown outcome.';
+// Render the same notice for older desktops and the audit log. Only fixed UI
+// phrases and public counters go to the localizer, never the lesson itself.
+const reviewText=parts=>parts.map(([phrase,values])=>phrase.replace(/\{(\w+)\}/g,(_,key)=>values[key])).join('');
 const text=value=>typeof value==='string'&&value.trim().length>0;
 // A replacement worker can reuse both the public run reference and delivery IDs.
 const feedbackScope=owner=>({episode_id:owner.session?.episodeId??null,
@@ -612,9 +622,10 @@ export class ThreeRoleClient extends EventEmitter {
   }
   publish(event,data={}){this.emit('event',{event,...data,...(event==='status'?{model_lock:{...this.modelLock},
     game_binding_retry_available:this.gameBindingRetryAvailable===true}:{})});}
-  publishPlayerNotice(source,message){
+  publishPlayerNotice(source,message,reviewParts){
     if(this.stopped)return;
-    const notice={role:'interaction',phase:'final_answer',source,text:message};
+    const notice={role:'interaction',phase:'final_answer',source,text:message,
+      ...(reviewParts?{review_parts:reviewParts}:{})};
     this.publish('assistant',notice);
     this.record('assistant',notice).catch(error=>this.publish('diagnostic',{
       type:'player_notice_record_failed',source,error:safeErrorMetadata(error)}));
@@ -3143,7 +3154,7 @@ export class ThreeRoleClient extends EventEmitter {
     }catch{return current()?{status:'unavailable',reason:'notebook_reader_unavailable',
       fallback:'list',automatic_retry:false}:rejected('stale_notebook_context');}
   }
-  async experience(role,args,{finalize=null}={}){
+  async experience(role,args,{finalize=null,ordinaryGuard=null}={}){
     if(!ROLES.includes(role)||!plainObject(args))
       return rejected('invalid_role_experience_arguments');
     const operation=args.operation;
@@ -3188,7 +3199,7 @@ export class ThreeRoleClient extends EventEmitter {
       let result;
       try{
         result=(await transport.request({op:'role_experience',args:{...effectiveArgs,role}},
-          finalize?{guard:()=>!this.stopped}:undefined)).result;
+          finalize?{guard:()=>!this.stopped}:ordinaryGuard?{guard:ordinaryGuard}:undefined)).result;
       }catch(error){
         if(!finalize)throw error;
         return {status:'unavailable',reason:'experience_result_unconfirmed',outcome_unknown:true};
@@ -3197,8 +3208,10 @@ export class ThreeRoleClient extends EventEmitter {
       // while global notes remain legally readable/writable. Fall back only for
       // global-eligible calls; episode-scoped work still needs the live worker.
       if(globalEligible&&result?.status==='unavailable'&&
-          (result.reason==='session_closed'||result.reason==='runtime_stopped'))
+          (result.reason==='session_closed'||result.reason==='runtime_stopped')){
+        if(ordinaryGuard&&!ordinaryGuard())return rejected('stale_experience_turn');
         return this.offlineExperience(role,effectiveArgs,{finalize});
+      }
       return result;
     }
     if(this.stopped&&operation!=='list')return {status:'unavailable',reason:'game_not_connected'};
@@ -3279,9 +3292,10 @@ export class ThreeRoleClient extends EventEmitter {
     // The player warning is host-owned and must not wait for a model turn.
     // Publishing here also means duplicate (run_ref, outcome) signals return
     // above and can never duplicate this notice.
-    const first=this.experienceFinalizeStartedMessage(outcome);
-    finalize.first_message=first;
-    this.publishPlayerNotice('experience_finalize_started',first);
+    const first=[['已确认本局{outcome}。三个角色正在后台复盘并保存可复用经验，请暂勿关闭软件或游戏，结果确认后会再次通知。',
+      {outcome:outcome==='victory'?'胜利':'失败'}]];
+    finalize.first_message=reviewText(first);
+    this.publishPlayerNotice('experience_finalize_started',finalize.first_message,first);
     finalize.first_message_sent=true;
     this.record('experience_finalize_started',{outcome,run_ref:runRef,
       episode_id:finalize.episode_id,review_id:finalize.review_id,first_message_sent:true,
@@ -3296,11 +3310,7 @@ export class ThreeRoleClient extends EventEmitter {
     return finalize;
   }
   experienceFinalizeOutcome(signal={}){return this.startExperienceFinalize(signal);}
-  experienceFinalizeStartedMessage(outcome){
-    const label=outcome==='victory'?'胜利':'失败';
-    return `已确认本局${label}。三个角色正在后台复盘并保存可复用经验，请暂勿关闭软件或游戏，结果确认后会再次通知。`;
-  }
-  finalizePlayerMessage(finalize){
+  finalizePlayerParts(finalize){
     const roles=Object.values(finalize.roles);
     const written=roles.reduce((count,entry)=>count+entry.written,0);
     const failed=roles.reduce((count,entry)=>count+entry.failed,0);
@@ -3311,20 +3321,28 @@ export class ThreeRoleClient extends EventEmitter {
     const inTransition=this.session?.defeatRecovery||
       ['ending_episode','navigating','loading','binding','handoff_ready','playing'].includes(this.session?.phase);
     const safeToClose=current&&!inTransition&&unknown===0&&this.terminalExperienceWrites.size===0&&!otherReviewOpen;
-    const episodeLabel=current?'本局':`前一局（${finalize.outcome==='victory'?'胜利':'失败'}，${finalize.episode_id}）`;
+    const parts=current?[['本局']]:[['前一局（{outcome}，{episode}）',
+      {outcome:finalize.outcome==='victory'?'胜利':'失败',episode:finalize.episode_id}]];
     const ready=finalize.outcome==='victory'&&current&&finalize.all_completed&&
       this.session?.status?.().next_mission_ready===true;
     const closeNotice=ready?(safeToClose?'现在可以安全关闭，或进入下一关。':'现在可以进入下一关。'):
       safeToClose?'现在可以安全关闭。':'';
-    if(finalize.all_completed)
-      return (written?`${episodeLabel}复盘已完成，确认保存 ${written} 项经验变更。`:
-        `${episodeLabel}复盘已完成，没有新增或修改经验。`)+closeNotice;
-    const issues=[];
-    if(failed)issues.push(`${failed} 项写入失败`);
-    if(unknown)issues.push(`${unknown} 项写入结果未确认`);
-    if(roles.some(entry=>['unavailable','interrupted','failed'].includes(entry.status)))
-      issues.push('部分角色未完成复盘');
-    return `${episodeLabel}复盘仅部分完成，确认保存 ${written} 项经验变更${issues.length?`，${issues.join('，')}`:''}。`+closeNotice;
+    if(finalize.all_completed){
+      parts.push(written?['复盘已完成，确认保存 {written} 项经验变更。',{written}]:['复盘已完成，没有新增或修改经验。']);
+    }else{
+      parts.push(['复盘仅部分完成，确认保存 {written} 项经验变更。',{written}]);
+      if(failed)parts.push(['{failed} 项写入失败。',{failed}]);
+      if(unknown)parts.push(['{unknown} 项写入结果未确认。',{unknown}]);
+      for(const [role,entry] of Object.entries(finalize.roles)){
+        parts.push(['{role}{status}，已保存 {written} 项。',{
+          role:reviewRole[role],status:reviewStatus[entry.status],written:entry.written}]);
+        if(entry.missingWrites)parts.push(['有 {missing} 项因缺少复盘编号未保存，尚无补交成功回执。',{missing:entry.missingWrites}]);
+        if(entry.reason&&entry.reason!=='review_id_missing'&&entry.status!=='interrupted')
+          parts.push(['{problem}。',{problem:reviewProblem[entry.reason]??'复盘请求未能送达'}]);
+      }
+    }
+    if(closeNotice)parts.push([closeNotice]);
+    return parts;
   }
   experienceFinalizeReviewMessage(finalize,role){
     const roleLabel={interaction:'战役与剧情',tactics:'关键战术',operator:'关键微操与操作'}[role];
@@ -3336,7 +3354,7 @@ export class ThreeRoleClient extends EventEmitter {
       actions_frozen:true,historical:true,
       review_scope:'global',scope:'global',read_only_review:true,
       ...(role==='interaction'?{host_player_notice_sent:true,host_notice_source:'experience_finalize_started'}:{}),
-      instruction:`终局 ${finalize.outcome} 已确认。只复盘本局${roleLabel}经验。每次调用 scapi_experience 都要传本消息的 review_id 及 scope: "global"，run_ref 可省略。先按主题 search，用 get 核对全文和必要的历史。${writing}写入后查看工具回执。没有可复用变更就结束本回合。actions_frozen=true，禁止任何局内动作及继续旧计划；收到过期回执应结束复盘。玩家状态由 Host 通知。`};
+      instruction:`终局 ${finalize.outcome} 已确认。只复盘本局${roleLabel}经验。每次调用 scapi_experience 都要传本消息的 review_id 及 scope: "global"，run_ref 可省略。若刚收到 experience_review_id_required，原请求未写入。要补交就在本回合原样保留 operation、entry_id、content（原来省略的仍省略），加上本编号和全局范围再提交。另写一条不能补交原请求。结果未知时禁止重发。先按主题 search，用 get 核对全文和必要的历史。${writing}写入后查看工具回执。没有可复用变更就结束本回合。actions_frozen=true，禁止任何局内动作及继续旧计划。收到过期回执应结束复盘。玩家状态由 Host 通知。`};
   }
   deliverExperienceFinalizeReview(finalize,role){
     const entry=finalize?.roles?.[role];
@@ -3380,28 +3398,38 @@ export class ThreeRoleClient extends EventEmitter {
     const entry=finalize.roles[role];
     if(this.stopped||finalize.status!=='running'||entry.reportedProblem===problem)return;
     entry.reportedProblem=problem;
-    const where=this.experienceFinalizeEpisode(finalize)?'本局':'前一局';
-    const label={interaction:'交流组',tactics:'战术组',operator:'操作组'}[role];
-    this.publishPlayerNotice('experience_finalize_error',where+label+'复盘异常，'+problem+'。');
+    const current=this.experienceFinalizeEpisode(finalize);
+    const parts=[['{where}{role}{status}。{problem}。',{where:current?'本局':'前一局',role:reviewRole[role],
+      status:reviewStatus[entry.status]??'复盘遇到问题',problem}]];
+    const waiting=this.otherReviewers(finalize,role);
+    if(waiting){
+      parts.push(['{waiting}仍在复盘。',{waiting}]);
+      if(current&&finalize.outcome==='victory'&&this.session?.phase!=='ending_episode')
+        parts.push(['此时接管可能中断复盘。']);
+    }
+    this.publishPlayerNotice('experience_finalize_error',reviewText(parts),parts);
+  }
+  otherReviewers(finalize,role){
+    return Object.entries(finalize.roles).filter(([other,entry])=>other!==role&&!entry.done)
+      .map(([other])=>reviewRole[other]).join('和');
   }
   terminalExperienceRole(finalize,role,status,reason=null){
     if(!finalize||finalize.status!=='running')return;
     const entry=finalize.roles?.[role];
     if(!entry||entry.done)return;
     entry.done=true;entry.status=status;entry.reason=reason;
+    delete entry.pendingReviewInput;
     entry.completed_at_ms=Date.now();
+    entry.missingWrites=entry.unboundWrites?.size??0;
     delete entry.unboundWrites;
     if(status!=='completed'){
-      const detail={write_failed:'经验写入失败',write_outcome_unconfirmed:'经验写入结果未确认',
-        review_thread_retired:'该角色的会话已结束',review_delivery_superseded:'复盘请求未能送达',
-        role_unavailable:'角色不可用',review_turn_incomplete:'复盘回合未正常完成',
-        read_failed:'经验读取失败',review_id_missing:'经验写入缺少本次复盘编号'}[reason];
-      this.reportReviewProblem(finalize,role,detail??'复盘请求未能送达');
+      this.reportReviewProblem(finalize,role,reviewProblem[reason]??'复盘请求未能送达');
     }else if(role==='interaction'&&finalize.outcome==='victory'&&this.experienceFinalizeEpisode(finalize)){
-      const waiting=['tactics','operator'].filter(r=>!finalize.roles[r].done)
-        .map(r=>r==='tactics'?'战术组':'操作组');
-      if(waiting.length)this.publishPlayerNotice('experience_finalize_progress',
-        '交流组已完成复盘，'+waiting.join('和')+'仍在复盘并核对经验，请稍候。');
+      const waiting=this.otherReviewers(finalize,role);
+      if(waiting){
+        const parts=[['交流组已完成复盘，{waiting}仍在复盘并核对经验，请稍候。',{waiting}]];
+        this.publishPlayerNotice('experience_finalize_progress',reviewText(parts),parts);
+      }
     }
     this.record('experience_finalize_role_finished',{role,outcome:finalize.outcome,
       run_ref:finalize.run_ref,episode_id:finalize.episode_id,review_id:finalize.review_id,
@@ -3479,11 +3507,23 @@ export class ThreeRoleClient extends EventEmitter {
     }
     const reviewId=JSON.parse(input).find(value=>value?.type==='host_experience_finalize')?.review_id;
     const finalize=this.experienceReviewById(reviewId);
-    const entry=finalize?.roles[this.bindings.get(params?.threadId)];
+    const role=this.bindings.get(params?.threadId);
+    const entry=finalize?.roles[role];
     if(!entry||entry.thread_id!==params.threadId||entry.done||this.stopped||finalize.status!=='running')
       throw new Error('terminal experience review expired before submission');
     entry.input_submitted=true;
     entry.expected_turn_id=params.expectedTurnId??null;
+    // A steer receipt acknowledges queueing. The current sample may still be
+    // producing an ordinary tool call. Only defer the boundary on a live turn
+    // whose ordered user-message events we have actually observed.
+    const prior=this.roles[role]?.lastUserInput;
+    if(method==='turn/steer'&&text(params.expectedTurnId)&&prior?.turnId===params.expectedTurnId&&
+      prior.episodeId===finalize.episode_id&&prior.run===finalize.run_ref&&
+      prior.transport===finalize.transport&&
+      this.experienceRoleTurn(role).active===params.expectedTurnId&&
+      this.experienceFinalizeEpisode(finalize)&&this.connected&&this.operator.transport===finalize.transport){
+      entry.pendingReviewInput={turnId:params.expectedTurnId,input};
+    }else delete entry.pendingReviewInput;
     const unmark=this.markExperienceReviewTurn(params.threadId,entry.expected_turn_id,finalize.episode_id);
     const start={entry,episodeId:finalize.episode_id};
     if(method==='turn/start')this.experienceReviewStarts.set(params.threadId,start);
@@ -3496,6 +3536,7 @@ export class ThreeRoleClient extends EventEmitter {
         if(text(turnId))entry.accepted_turn_id=entry.expected_turn_id=turnId;
         return receipt;
       }catch(error){
+        delete entry.pendingReviewInput;
         if(method==='turn/steer'&&!error.outcomeUnknown&&Number.isInteger(error.code)&&this.isInactiveTurn(error))unmark?.();
         missingStartReceipt=method==='turn/start'&&error.outcomeUnknown===true&&!entry.expected_turn_id;
         throw error;
@@ -3507,6 +3548,60 @@ export class ThreeRoleClient extends EventEmitter {
   }
   experienceReviewById(reviewId){
     return [...this.experienceFinalizes.values()].find(value=>value.review_id===reviewId);
+  }
+  observeExperienceInput(role,{threadId,turnId,item}){
+    const state=this.roles[role];
+    if(!text(turnId)||state?.threadId!==threadId||!Array.isArray(item.content)||
+       this.experienceRoleTurn(role).active!==turnId)return;
+    for(const part of item.content){
+      if(part?.type!=='text'||!text(part.text))continue;
+      state.lastUserInput={turnId,episodeId:this.session?.episodeId,run:this.runRef,
+        transport:this.operator?.transport};
+      if(!part.text.includes('"host_experience_finalize"'))continue;
+      for(const review of this.experienceFinalizes.values()){
+        const entry=review.roles[role],waiting=entry?.pendingReviewInput;
+        if(waiting?.turnId!==turnId||entry.thread_id!==threadId||entry.expected_turn_id!==turnId||
+           waiting.input!==part.text||review.status!=='running'||entry.done)continue;
+        delete entry.pendingReviewInput;
+        this.record('experience_finalize_input_observed',{role,thread_id:threadId,turn_id:turnId,
+          episode_id:review.episode_id,review_id:review.review_id}).catch(()=>{});
+      }
+    }
+  }
+  experienceBeforeReview(role,args,threadId,turnId,episodeId){
+    for(const review of this.experienceFinalizes.values()){
+      const entry=review.roles[role];
+      if(review.episode_id!==episodeId||entry?.pendingReviewInput?.turnId!==turnId||
+         entry.expected_turn_id!==turnId||entry.thread_id!==threadId||entry.turns.has(turnId))continue;
+      // Capture the ordinary request at arrival. A later userMessage cannot
+      // change its owner while it waits behind an outstanding worker request.
+      const current=()=>this.connected&&this.operator.transport===review.transport&&
+        this.runRef===review.run_ref&&this.experienceFinalizeEpisode(review)&&
+        this.bindings.get(threadId)===role&&this.roles[role]?.threadId===threadId&&
+        review.status==='running'&&!entry.done;
+      if(!current()||this.experienceRoleTurn(role).active!==turnId)return null;
+      if(args.operation==='list'||ragRead(args.operation))return this.experience(role,args);
+      entry.pending++;
+      const pending=this.experience(role,args,{ordinaryGuard:current}).catch(()=>({
+        status:'unavailable',reason:'experience_result_unconfirmed',outcome_unknown:true,
+      })).then(result=>{
+        if(result?.outcome_unknown===true||result?.status==='outcome_unknown'){
+          entry.unknown++;
+          this.reportReviewProblem(review,role,reviewProblem.write_outcome_unconfirmed);
+        }
+        this.record('experience_before_review_receipt',{role,thread_id:threadId,turn_id:turnId,
+          episode_id:episodeId,operation:args.operation,status:result?.status,written:result?.written===true}).catch(()=>{});
+        return result;
+      }).finally(()=>{
+        this.terminalExperienceWrites.delete(pending);
+        entry.pending--;
+        if(review.status==='running')this.settleExperienceReviewTurn(review,role);
+        this.maybeFinishExperienceFinalize(review);
+      });
+      this.terminalExperienceWrites.add(pending);
+      return pending;
+    }
+    return null;
   }
   experienceFinalizeTurnCompleted(role,threadId,turn){
     if(this.stopped||!text(turn?.id))return;
@@ -3524,6 +3619,8 @@ export class ThreeRoleClient extends EventEmitter {
     entry.turn_status=entry.turns.get(entry.expected_turn_id);
     if(entry.turn_status!=='completed'){
       this.terminalExperienceRole(finalize,role,entry.turn_status==='interrupted'?'interrupted':'failed','review_turn_incomplete');
+    }else if(entry.pendingReviewInput){
+      this.terminalExperienceRole(finalize,role,'failed','review_delivery_superseded');
     }else if(entry.unboundWrites?.size){
       this.terminalExperienceRole(finalize,role,'failed','review_id_missing');
     }else if(entry.readFailed){
@@ -3535,8 +3632,14 @@ export class ThreeRoleClient extends EventEmitter {
   experienceForTool(role,args,threadId,turnId){
     if(!Object.hasOwn(args,'review_id')){
       const marks=this.experienceReviewTurns.get(threadId);
+      const episodes=marks?.get(turnId)?.episodes;
+      if(episodes?.size===1){
+        const ordinary=this.experienceBeforeReview(role,args,threadId,turnId,episodes.values().next().value);
+        if(ordinary)return ordinary;
+      }
       if(ragRead(args.operation)&&marks?.get(turnId)?.episodes.size)
-        return rejected('experience_review_id_required');
+        return {...rejected('experience_review_id_required'),
+          instruction:'Use the review_id from host_experience_finalize and scope:"global" for this review read. Never guess the ID.'};
       if(args.operation!=='list'&&!ragRead(args.operation)&&marks){
         if(marks.get(turnId)?.episodes.size){
           // A rejected, unbound write never reached storage. Allow the same
@@ -3547,9 +3650,9 @@ export class ThreeRoleClient extends EventEmitter {
               entry.expected_turn_id!==turnId||entry.turns.has(turnId)||!this.experienceFinalizeEpisode(review))continue;
             entry.unboundWrites??=new Set();
             entry.unboundWrites.add(JSON.stringify([args.operation,args.entry_id,args.content]));
-            this.reportReviewProblem(review,role,'经验写入缺少本次复盘编号');
+            this.reportReviewProblem(review,role,'这次写入缺少复盘编号，未保存，可在本回合补交');
           }
-          return rejected('experience_review_id_required');
+          return {...rejected('experience_review_id_required'),written:false,instruction:reviewCorrection};
         }
         // An empty marks map still records this thread's review history.
         // A completed or evicted physical turn may not write as an ordinary one.
@@ -3567,6 +3670,9 @@ export class ThreeRoleClient extends EventEmitter {
       (entry.expected_turn_id&&entry.expected_turn_id!==turnId)||entry.turns.has(turnId))
       return rejected('stale_experience_review');
     entry.expected_turn_id=turnId;
+    // A correctly bound review call also proves receipt, even if delivery
+    // notifications are delayed. Never reopen the prior ordinary window.
+    delete entry.pendingReviewInput;
     this.markExperienceReviewTurn(threadId,turnId,finalize.episode_id);
     const {review_id:reviewId,...request}=args;
     const valid=(request.scope==='global'&&['list','search','get','record','revise','refute','delete'].includes(request.operation)&&
@@ -3658,9 +3764,10 @@ export class ThreeRoleClient extends EventEmitter {
   }
   publishExperienceFinalizeCompletion(finalize,{timedOutRoles=[],unavailableRoles=[]}={}){
     if(!finalize||finalize.status!=='completed'||this.stopped)return false;
-    const second=this.finalizePlayerMessage(finalize);
+    const parts=this.finalizePlayerParts(finalize);
+    const second=reviewText(parts);
     finalize.second_message=second;
-    this.publishPlayerNotice('experience_finalize_completed',second);
+    this.publishPlayerNotice('experience_finalize_completed',second,parts);
     finalize.second_message_sent=true;
     this.record('experience_finalize_player_notified',{outcome:finalize.outcome,
       run_ref:finalize.run_ref,episode_id:finalize.episode_id,review_id:finalize.review_id,all_completed:finalize.all_completed,
@@ -3674,6 +3781,7 @@ export class ThreeRoleClient extends EventEmitter {
       if(finalize.status!=='running')continue;
       finalize.reason=reason;finalize.status='stopped';
       for(const entry of Object.values(finalize.roles)){
+        delete entry.pendingReviewInput;
         if(!entry.done)Object.assign(entry,{done:true,status:'cancelled',reason,completed_at_ms:Date.now()});
       }
       this.finishExperienceFinalize(finalize);
@@ -3994,8 +4102,22 @@ export class ThreeRoleClient extends EventEmitter {
     const role=this.bindings.get(p.threadId);
     if(!role){if(message.id!==undefined)this.rpc.respond(message.id,toolResult(rejected('unbound_request')));return;}
     const state=this.roles[role];
+    // One turn can contain many model requests. Queued player/role input does
+    // not end a wait. Only new output from that turn can re-arm its notice.
+    if(state?.overloadNoticeTurn && state.overloadNoticeTurn===p.turnId &&
+      (message.method==='item/tool/call'||(message.method==='item/completed'&&p.item?.type==='agentMessage')))
+      delete state.overloadNoticeTurn;
     if(message.method==='item/tool/call'){this.handleTool(role,message);return;}
     if(this.stopped)return;
+    if(message.method==='error'&&p.willRetry===true&&p.error?.codexErrorInfo==='serverOverloaded'&&
+      state?.threadId===p.threadId&&!state.retired&&!state.failed&&
+      state.phase!=='unavailable'&&state.phase!=='stopped'&&text(p.turnId)&&
+      (role==='operator'?this.operator:state)?.activeTurn===p.turnId&&state.overloadNoticeTurn!==p.turnId){
+      state.overloadNoticeTurn=p.turnId;
+      this.publish('model_overloaded',{role});
+    }
+    if((message.method==='item/started'||message.method==='item/completed')&&p.item?.type==='userMessage')
+      this.observeExperienceInput(role,p);
     if(state?.selection?.use_max_context&&state.threadId===p.threadId){
       if(message.method==='turn/started')state.contextTurnId=p.turn?.id;
       if(message.method==='thread/tokenUsage/updated')this.observeContextWindow(role,state,p);
@@ -4042,7 +4164,10 @@ export class ThreeRoleClient extends EventEmitter {
         }}
       if(message.method==='error'&&p.willRetry!==true)this.roleUnavailable(role,new Error(p.error?.message??'role unavailable'));
     }
-    if(message.method==='turn/completed')this.experienceReviewTurns.get(p.threadId)?.delete(p.turn?.id);
+    if(message.method==='turn/completed'){
+      this.experienceReviewTurns.get(p.threadId)?.delete(p.turn?.id);
+      if(state.lastUserInput?.turnId===p.turn?.id)delete state.lastUserInput;
+    }
     if(message.method==='item/started'&&p.item?.type==='contextCompaction'){
       const accepted=role==='operator'?newOperatorCompaction:state.beginCompaction(p.item.id,p.turnId);
       if(accepted){this.invalidateNotebook(role);if(role==='operator')state.phase='compacting';

@@ -8,6 +8,7 @@ import shutil
 import sys
 import re
 import time
+import unicodedata
 from collections import deque
 from pathlib import Path
 
@@ -24,7 +25,7 @@ from desktop_widgets import (ChoiceBox, DesktopSettingsDialog, DraftEditor, QLab
                              TabWidget, localize_placeholder, retranslate_children)
 from preferences import load_preferences, preferences_path, resource_root, save_preferences
 from history_settings import HistorySettingsDialog
-from ui_text import localize, set_language, translate
+from ui_text import localize, localize_review, set_language, translate
 
 
 def activate_exact_game(target):
@@ -74,7 +75,9 @@ def excess_line_breaks(body: str) -> tuple[int, int] | None:
     text = text.replace(r"\r\n", "\n").replace(r"\n", "\n")
     breaks = text.count("\n")
     if breaks:
-        characters = sum(not char.isspace() for char in text)
+        # Invisible format controls such as U+2063 can alternate with every
+        # newline. Exclude them only from the count, preserving the message.
+        characters = sum(not char.isspace() and unicodedata.category(char) != "Cf" for char in text)
         if breaks > characters:
             return breaks, characters
     return None
@@ -2666,7 +2669,13 @@ class MainWindow(QMainWindow):
             if event.get("phase") not in (None, "final_answer"):
                 self.diagnostic(pretty(event))
             else:
-                self._show_reply(role, event.get("text"), from_model="source" not in event)
+                body = event.get("text")
+                if role == "interaction" and event.get("source") in (
+                    "experience_finalize_started", "experience_finalize_progress",
+                    "experience_finalize_error", "experience_finalize_completed",
+                ):
+                    body = localize_review(body, event.get("review_parts"))
+                self._show_reply(role, body, from_model="source" not in event)
         elif kind == "account":
             account = event.get("account", event.get("result", event))
             # An asynchronous read can complete after sign-in has been confirmed.

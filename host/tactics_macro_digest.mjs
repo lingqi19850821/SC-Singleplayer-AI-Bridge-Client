@@ -18,7 +18,7 @@ export const TACTICS_DROPPED_SOURCES=Object.freeze([
   'own_units','observe_view','resource_sites','remembered_buildings','building_memory_status',
   'minimap_geometry','ui_counters','list_views','saved_views','list_saves','resources',
   'terrain','terrain_view','terrain_updates','screen_terrain','screen_terrain_creep','knowledge',
-  'learned_capabilities',
+  'learned_capabilities','view_minimap_markers',
 ]);
 
 export const TACTICS_RECOVERY_SOURCES=Object.freeze([
@@ -277,6 +277,7 @@ export class TacticsMacroDigest {
     this.lastEmittedAt=null;
     this.lastPeriodicAt=null;
     this.pendingThreatCounts=new Map();
+    this.pendingFighters=new Map();
     this.pendingThreatSequences=new Set();
     this.pendingThreatTotal=0;
     this.lastThreatKind=null;
@@ -428,7 +429,12 @@ export class TacticsMacroDigest {
         if(!isObject(record)||typeof record.source!=='string')continue;
         const beforeView=this.information.view;
         this._applyRecord(message,record);
+        const priorFighters=this.visibleEffects.fighters;
         if(this.visibleEffects.observe(message,record,beforeView,this.information.view))majorEvent=true;
+        const fighters=this.visibleEffects.fighters;
+        if(fighters&&fighters!==priorFighters){
+          for(const relation of Object.keys(fighters.groups))this.pendingFighters.set(relation,fighters);
+        }
         if(record.source==='minimap_geometry'&&
             message.historical!==true&&message.replayed!==true&&
             (message.run_ref===undefined||message.run_ref===this.runRef)){
@@ -637,6 +643,12 @@ export class TacticsMacroDigest {
     if(this.playerColors)result.player_colors=clone(this.playerColors);
     if(this.visibleLosses)result.visible_losses_this_run=clone(this.visibleLosses);
     this.visibleEffects.project(result);
+    // A flight can start and end between two digests. Only retain a time
+    // for each such sighting, never a cached position, target or heading.
+    for(const [relation,sample] of this.pendingFighters){
+      if(!result.viewport_interceptors?.groups[relation])
+        (result.recent_interceptors??={})[relation]=sample.observed_tick_ms;
+    }
     // Strictly sparse, like the other learned/derived sections: a run without
     // learned capabilities must remain byte-identical to the old payload.
     if(this.learnedCapabilities.length)result.unit_capabilities=clone(this.learnedCapabilities);
@@ -669,7 +681,8 @@ export class TacticsMacroDigest {
       if(preview)return {result:emitted,reason,knowledgeUpdates};
       // The emitted digest carries the summary, but the next calm digest must
       // not be treated as a change merely because the pending counts cleared.
-      const {threat_summary:_emittedThreatSummary,...calmWorldState}=worldState;
+      const {threat_summary:_emittedThreatSummary,recent_interceptors:_recentFighters,...calmWorldState}=worldState;
+      const sightings=[...this.pendingFighters];
       const majorEventRevision=this.majorEventRevision;
       const threatCounts=[...this.pendingThreatCounts];
       const threatSequences=[...this.pendingThreatSequences];
@@ -683,6 +696,9 @@ export class TacticsMacroDigest {
         }
         // Observations may arrive while the input's audit entry is written.
         // Only consume the events captured in this snapshot.
+        for(const [relation,sample] of sightings){
+          if(this.pendingFighters.get(relation)===sample)this.pendingFighters.delete(relation);
+        }
         for(const [kind,count] of threatCounts){
           const remaining=(this.pendingThreatCounts.get(kind)??0)-count;
           if(remaining>0)this.pendingThreatCounts.set(kind,remaining);
@@ -726,6 +742,8 @@ export class TacticsMacroDigest {
     if(this.hasWorldBaseline){
       const result={...this.payload,action_seq:hostActionSeq(actionSeq)};
       delete result.visible_unit_effects;
+      delete result.viewport_interceptors;
+      delete result.recent_interceptors;
       records.push({source:'tactics_macro_digest',update:'replace',result});
     }
     return records;

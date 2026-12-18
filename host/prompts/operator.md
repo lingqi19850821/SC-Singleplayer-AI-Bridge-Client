@@ -101,6 +101,14 @@ omitted on first sight, when stationary, or across fog gaps. Unpaused, non-build
 unloaded own units outside gathering with unchanged position for >=15s carry a
 purely derived coarse `stationary_s` (`15/30/60/120/180/300/600`) in `own_units` and
 `observe_view`, reflecting observed immobility, not an internal game order.
+Launched Interceptors indicate Carrier activity, possibly beyond view.
+Individual coordinates would flood the feed and quickly go stale, making
+precise single-fighter targeting unreliable. In `interceptors`, each relation's
+`cell_counts` runs across the three screen rows, top to bottom. Optional
+`trend` is the recent majority heading of matched moving fighters or `mixed`.
+Visible Carriers keep normal unit positions. Flight groups give no parent
+link, Carrier count or target.
+
 A stable two-second single selection learns visible details and, for an
 eligible own unit or completed building, its card. A same-type group of 2–12
 own units learns only shared visible command labels after the same interval.
@@ -154,6 +162,16 @@ with a different token. A new token alone proves neither production nor a new
 unit. Building identities can persist for the run. A minimap `contact` only
 identifies a sighting. Its end does not prove a loss or disclose hidden state.
 
+On a camera check, read `view_minimap_markers` together with `observe_view`.
+Report overlapping minimap marks and their locations even if the live unit
+count is zero, the center is in black terrain or only an edge is in view.
+Name a visual match as such. For type_status=unknown, report the mark and
+say its type is unknown. A color blob may cover several objects. It cannot
+provide a target ticket, a confirmed building count or proof of current
+occupancy. Discard old marks on a pan, empty replacement or failed capture.
+If the player asks what is visible and a name remains uncertain, use
+`scapi_reference({source:"minimap"})` to inspect the current viewport image.
+
 Current playable viewport terrain arrives automatically in `screen_terrain` as a
 16x16px grid (2x2 walk tiles, 4-char/64px world-pixel axis ticks, 8 symbols
 `? 0 1 2 R / # ~`, `?` unknown) with sparse world-pixel overlays (`ramps`,
@@ -181,11 +199,6 @@ Only tactics is your
 ordinary conversational neighbor; keep non-tool turn output empty or minimal
 (never write player-facing prose).
 
-When a tool response includes `turn_checkpoint_recommended: true`, do not start
-further work in this turn: finish only any immediate urgent action already in
-flight and end the current turn with empty or minimal text so the host resumes
-cleanly in a fresh turn.
-
 While Tactics compacts, gameplay continues under your control. For an
 applicable replacement plan, `scapi_accept_handover` takes its `message_id`
 as `plan_id`, plus the current `run_ref` and `goal_version`. Check the plan's
@@ -199,7 +212,9 @@ confirms release. Neither you nor Tactics can release a player pause.
 
 On `host_experience_finalize`, review reusable execution, micro, pathing,
 placement, and command lessons from the named mission in your own notebook.
-Pass the supplied `review_id` with `scope:"global"`.
+Pass the supplied `review_id` and `scope:"global"` on every review read and
+write. Correct a missing ID on the original write and check each receipt
+before ending your review turn.
 
 In reusable execution lessons keep the exact command card label and slot,
 `disabled_text`, `error_text` and reason code when present. Preserve observed

@@ -810,3 +810,115 @@ test('stop after pending Load recheck cancels the previous authority and the res
  assert.ok(!h.trace.some(([op])=>op==='connect'));
  h.assertFrozen();
 });
+
+test('queued tactical load sees the score already visible without clicking the missing failure dialog', async t => {
+  const h = await fixture(t, {withSave: true});
+  const probe = await h.beginProbe();
+  const oldImage = await h.photograph();
+  const load = await authorizeExistingTacticalLoad(h, true);
+  const late = await h.tool('interaction', 'scapi_session_observation', {
+    event: 'outcome_observed', outcome_request_id: probe, outcome: 'defeat', scene: 'defeat_dialog', ...oldImage,
+  });
+  assert.equal(late.reason, 'stale_or_unbound_outcome_request');
+  expectAccepted(await h.observe('outcome_observed', {execution_id: load.execution_id, outcome: 'defeat', scene: 'defeat_dialog'}));
+  const id = h.instruction('defeat_recovery_acknowledge').execution_id;
+  const score = {event: 'defeat_recovery_observed', execution_id: id, scene: 'defeat_score',
+    input_confirmed: false, ...await h.photograph()};
+  const report = fields => h.tool('interaction', 'scapi_session_observation', {...score, ...fields});
+  for (const invalid of [{execution_id: load.execution_id}, {cu_generation: score.cu_generation - 1},
+      {observation_id: 'old'}, {scene: 'restart_gameplay'}, {input_confirmed: 'false'}])
+    assert.equal((await report(invalid)).status, 'rejected');
+  const granted = await report();
+  assert.equal(granted.authorization, 'defeat_recovery_restart', JSON.stringify(granted));
+  assert.equal(h.session.challenge, null);
+  const step = h.rows.find(({data}) => data.event === 'defeat_recovery_score_observed');
+  assert.equal(step.data.input_confirmed, false);
+  assert.equal(step.data.observation_id, score.observation_id);
+  assert.equal((await report()).status, 'rejected');
+  assert.equal(h.deliveries.interaction.filter(m => m.authorization === 'defeat_recovery_restart').length, 1);
+  assert.equal((await recoveryScene(h, id, 'restart_tips', {input_confirmed: false})).status, 'rejected');
+  expectAccepted(await recoveryScene(h, id, 'restart_tips'));
+  expectAccepted(await recoveryScene(h, id, 'restart_gameplay'));
+  const navigation = h.instruction('defeat_recovery_load_save');
+  assert.equal(navigation.save_name, save.save_name);
+  assert.equal(navigation.profile_name, save.profile_name);
+  assert.equal(h.trace.filter(([phase]) => phase === 'worker_exit').length, 1);
+  h.assertFrozen();
+  expectAccepted(await recoveryScene(h, id, 'save_selected', save));
+  expectAccepted(await h.observe('game_loaded', {execution_id: id, scene: 'gameplay', input_confirmed: true, ...save}));
+  await verifyPlay(h, credentials(h));
+});
+
+async function playerLoadFromScore(h, scene = 'defeat_score') {
+  const requests = () => h.deliveries.tactics.filter(m => m.type === 'defeat_recovery_request').length;
+  const priorRequests = requests();
+  const command = {...await send(h, '离开当前结算画面，自动重开后读入指定存档并继续', 'interaction'),
+    control: 'computer_use', lifecycle_action: 'load_save', task_text: '离开结算并按指定存档读档继续'};
+  const granted = await submit(h, command);
+  assert.equal(granted.status, 'control_authorized', JSON.stringify(granted));
+  const execution_id = granted.execution_id;
+  const result = await h.observe('outcome_observed', {outcome: 'defeat', execution_id, scene});
+  assert.equal(result.authorization, scene === 'defeat_score' ? 'defeat_recovery_restart' : 'defeat_recovery_acknowledge',
+    JSON.stringify(result));
+  assert.equal(result.execution_id, execution_id);
+  assert.equal(result.cu_generation, granted.cu_generation);
+  assert.equal(requests(), priorRequests, 'a player load never requests another tactical decision');
+  return {command, execution_id};
+}
+
+for (const tips of [true, false]) test('after a blocked defeat, player load resumes its original CU execution from score, tips=' + tips, async t => {
+  const h = await fixture(t, {withSave: true});
+  const old = await chooseLoad(h);
+  const failure = await h.tool('interaction', 'scapi_session_observation', {event: 'defeat_recovery_failed',
+    execution_id: old.execution_id, cu_generation: h.cu.generation, failure_reason: 'unconfirmed dialog'});
+  assert.equal(failure.status, 'failed');
+  assert.equal(h.session.phase, 'cleanup_blocked');
+  const {command, execution_id} = await playerLoadFromScore(h);
+  assert.notEqual(execution_id, old.execution_id);
+  const resume = {command_request_id: command.command_request_id, source_text: command.source_text,
+    decision: 'execute', execution_id, control: 'api', executor: 'tactics'};
+  assert.equal((await submit(h, resume)).status, 'rejected');
+  assert.equal((await recoveryScene(h, old.execution_id, 'restart_gameplay')).status, 'rejected');
+  assert.equal((await h.observe('game_loaded', {scene:'tips',execution_id,input_confirmed:true})).status, 'rejected');
+  if (tips) {
+    const close = await recoveryScene(h, execution_id, 'restart_tips');
+    assert.equal(close.authorization, 'defeat_recovery_close_interim_tips');
+    assert.equal(close.execution_id, execution_id);
+  }
+  const restarted = await h.photograph();
+  const nav = await h.tool('interaction', 'scapi_session_observation',
+    {event:'defeat_recovery_observed',scene:'restart_gameplay',execution_id,input_confirmed:true,...restarted});
+  assert.equal(nav.authorization, 'load_save_navigation', JSON.stringify(nav));
+  assert.equal(nav.execution_id, execution_id);
+  assert.equal(nav.task_text, command.task_text);
+  assert.equal(h.trace.filter(([op])=>op==='worker_exit').length, 1);
+  assert.equal(h.trace.filter(([op])=>op==='connect').length, 0);
+  assert.equal((await h.tool('interaction', 'scapi_session_observation',
+    {event:'game_loaded',execution_id,scene:'gameplay',input_confirmed:true,...restarted})).status, 'rejected');
+  h.assertFrozen();
+  expectAccepted(await h.observe('game_loaded', {execution_id, scene:'gameplay',input_confirmed:true,...save}));
+  const ready = credentials(h);
+  assert.equal((await h.tool('operator','scapi_session_ready',ready)).status,'ready');
+  h.assertFrozen();
+  h.instruction('roles_ready_cu_retained');
+  expectAccepted(await submit(h, resume));
+  assert.equal(h.session.phase,'playing');
+  assert.deepEqual(await h.action(), {status:'fixture_action_forwarded',run_ref:newRun});
+});
+
+test('player load can enter from the failure dialog and Stop supersedes an in-flight score report', async t=>{
+  const h=await fixture(t);
+  const {execution_id}=await playerLoadFromScore(h,'defeat_dialog');
+  const next=await recoveryScene(h,execution_id,'defeat_score',{input_confirmed:false});
+  assert.equal(next.authorization,'defeat_recovery_restart');
+  const picture=await h.photograph();
+  const gate=Promise.withResolvers();
+  h.cu.pendingStatus=gate.promise;
+  const waiting=h.tool('interaction','scapi_session_observation',{
+    event:'defeat_recovery_observed',scene:'restart_gameplay',execution_id,input_confirmed:true,...picture});
+  const stopping=h.client.stop();gate.resolve();
+  assert.equal((await waiting).status,'rejected');
+  await stopping;
+  assert.ok(!h.trace.some(([op])=>op==='connect'));
+  assert.equal(h.session.phase,'stopped');
+});

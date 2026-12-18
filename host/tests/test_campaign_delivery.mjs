@@ -17,6 +17,23 @@ function accept(state,record,extra){
   return projected.result;
 }
 
+test('Operator sees a whole fresh grid on the same view packet, including same-coverage concentration and reversal',()=>{
+  const s=new PlayerInformationState();
+  const grid={count:8,cells:[5,6],cell_counts:[0,0,0,0,7,1,0,0,0],trend:'W'};
+  const carrier={entity_token:worker,name:'Protoss Carrier',relation:'enemy',position:{x:80,y:123}};
+  accept(s,replace({status:'observed',observed_tick_ms:1,units:{[worker]:carrier},interceptors:{enemy:grid}}));
+  const out=accept(s,patch({'/interceptors/enemy/cell_counts/4':1,'/interceptors/enemy/cell_counts/5':7,
+    '/interceptors/enemy/trend':'E','/observed_tick_ms':21,['/units/'+worker+'/position/x']:81}));
+  const current={...grid,cell_counts:[0,0,0,0,1,7,0,0,0],trend:'E'};
+  assert.deepEqual(out.set['/interceptors'],{enemy:current});
+  assert.deepEqual(out.xy[worker],[81,null]);
+  assert.deepEqual(s.view.units[worker].position,{x:81,y:123});
+  assert.deepEqual(accept(s,patch({'/observed_tick_ms':41})).set['/interceptors'],{enemy:current});
+  assert.equal(accept(s,patch({},['/interceptors/enemy/trend'])).set['/interceptors'].enemy.trend,undefined);
+  assert.deepEqual(accept(s,patch({},['/interceptors/enemy'])).remove,['/interceptors/enemy']);
+  assert.equal(s.recoveryMessage({run:'current',generation:1}).records.find(r=>r.source===view).result.interceptors,undefined);
+});
+
 test('normal Operator context preserves brood zero, coarse fighters and distinct visible areas',()=>{
   const state=new PlayerInformationState();
   const area={kind:'psionic_storm',visible_bounds_px:{left:10,right:50,top:5,bottom:20}};
@@ -86,7 +103,7 @@ test('the installed source manual lookup exposes the new parameters and live sta
   for(const [mode,query,keys] of [['op','select_at',['larva_of','gathering','entity_token']],
       ['op','select_same_type',['larva:true','x,y']],
       ['topic','automatically-supplied-fields',['repairing','construction_site','larva_count','hatching_target',
-        'stasis_field','plagued','psionic_storm','interceptors','3x3 screen grid','7–9 bottom','scarab']]]){
+        'stasis_field','plagued','psionic_storm','interceptors','3x3 screen grid','7–9 bottom','scarab','cell_counts','trend','Carrier','viewport_interceptors','recent_interceptors']]]){
     const value=readPlayerReference({mode,query});
     assert.equal(value.status,'ok');
     for(const key of keys)assert.ok(JSON.stringify(value.excerpts).includes(key),key);

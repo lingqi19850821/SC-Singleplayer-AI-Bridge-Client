@@ -762,3 +762,117 @@ test('request context stays fixed during a tracked HTTP series and end-turn only
   assert.equal(events.filter(row=>row.kind==='summary').at(-1).thread_id,'thread-2');
   assert.equal(events.filter(row=>row.kind==='summary').at(-1).outcome,'aborted');
 });
+
+test('WS overload without numeric 429, HTTP 503 overload fallback, mid-output response.failed guard, and statusless hard quota',async t=>{
+  let upstreamSocket=null,httpCalls=0;
+  const upstream=await startUpstream((req,res)=>{
+    req.resume();
+    req.on('end',()=>{
+      httpCalls++;
+      if(httpCalls===1){
+        res.writeHead(503,{'content-type':'application/json','retry-after':'333','x-oai-request-id':'req_503'});
+        res.end(JSON.stringify({error:{type:'service_unavailable_error',code:'server_is_overloaded',
+          message:'Our servers are currently overloaded. Please try again later.'}}));
+        return;
+      }
+      completeStream(res);
+    });
+  },(req,socket)=>{
+    upstreamSocket=socket;
+    acceptWebSocket(req,socket);
+  });
+  t.after(()=>upstream.close());
+  const {events,onRateLimit}=eventSink();
+  const proxy=await startCodexLoopbackProxy({upstreamOrigin:upstream.origin,onRateLimit});
+  t.after(()=>proxy.close());
+
+  const url=`${proxy.baseUrl}/responses`;
+  const headers=turnHeaders('thread-ov','turn-ov');
+  const {socket}=await openWebSocket(url,headers);
+  t.after(()=>socket.destroy());
+
+  const nextFrameText=()=>new Promise(resolve=>{
+    socket.once('data',chunk=>{
+      const second=chunk[1]&0x7f;
+      const hdr=second===126?4:2;
+      resolve(chunk.subarray(hdr).toString('utf8'));
+    });
+  });
+  const sendSample=async(turnId)=>{
+    const outgoingLength=Buffer.byteLength(JSON.stringify({type:'response.create',
+      client_metadata:{thread_id:'thread-ov',turn_id:turnId},input:'private prompt'}))+12;
+    let bytes=0;
+    const arrived=new Promise(resolve=>{
+      const onData=chunk=>{if((bytes+=chunk.length)>=outgoingLength){upstreamSocket.off('data',onData);resolve();}};
+      upstreamSocket.on('data',onData);
+    });
+    outgoingSample(socket,'thread-ov',turnId);
+    await arrived;
+  };
+
+  // 1. WS overload frame without status=429 rewrites retry-after to 0 and records overload_classification
+  await sendSample('turn-ov');
+  const frameTask1=nextFrameText();
+  upstreamSocket.write(encodeWebSocketFrame(JSON.stringify({
+    type:'error',headers:{'retry-after':'333','x-oai-request-id':'req_ws_ov'},
+    error:{type:'service_unavailable_error',code:'server_is_overloaded',
+      message:'Our servers are currently overloaded. Please try again later.',token:'sk-private-secret'},
+  })));
+  const rewritten1=JSON.parse(await frameTask1);
+  assert.equal(rewritten1.headers['retry-after'],'0');
+  assert.equal(rewritten1.error.headers['retry-after'],'0');
+
+  // 2. HTTP 503 overload fallback shares the same episode request_id and retries immediately to 200 OK
+  const fallbackRes=await postJson(url,{},headers);
+  assert.equal(fallbackRes.statusCode,200);
+  assert.equal(httpCalls,2);
+  const ovSummary=await captureEvent(events,row=>row.kind==='summary'&&row.turn_id==='turn-ov');
+  const ovAttempts=events.filter(row=>row.kind==='attempt'&&row.turn_id==='turn-ov');
+  assert.equal(ovAttempts.length,2);
+  assert.equal(ovAttempts[0].match_branch,'overload_classification');
+  assert.equal(ovAttempts[0].http_status,null);
+  assert.equal(ovAttempts[0].frame_type,'error');
+  assert.equal(ovAttempts[0].error_code,'server_is_overloaded');
+  assert.equal(ovAttempts[1].match_branch,'overload_classification');
+  assert.equal(ovAttempts[1].http_status,503);
+  assert.equal(ovSummary.outcome,'recovered');
+  assert.equal(ovSummary.sampling_complete,true);
+  assert.ok(ovAttempts.every(row=>row.request_id===ovSummary.request_id));
+  assert.doesNotMatch(JSON.stringify(ovAttempts),/sk-private-secret/);
+
+  // 3. response.failed before output injects retry-after 0, but after output delta does not force retry
+  await sendSample('turn-rf-clean');
+  const rfCleanTask=nextFrameText();
+  upstreamSocket.write(encodeWebSocketFrame(JSON.stringify({
+    type:'response.failed',response:{status:'failed',error:{code:'server_is_overloaded',message:'Selected model is at capacity.'}},
+  })));
+  const rfClean=JSON.parse(await rfCleanTask);
+  assert.equal(rfClean.response.error.headers['retry-after'],'0');
+
+  await sendSample('turn-rf-partial');
+  const deltaTask=nextFrameText();
+  upstreamSocket.write(encodeWebSocketFrame(JSON.stringify({type:'response.output_text.delta',delta:'partial'})));
+  await deltaTask;
+  const rfPartialTask=nextFrameText();
+  upstreamSocket.write(encodeWebSocketFrame(JSON.stringify({
+    type:'response.failed',response:{status:'failed',error:{code:'server_is_overloaded',message:'Selected model is at capacity.'}},
+  })));
+  const rfPartial=JSON.parse(await rfPartialTask);
+  assert.equal(rfPartial.response.error.headers?.['retry-after'],undefined);
+
+  // 4. Hard quota without numeric 429 strips retry-after and fails fast
+  await sendSample('turn-hq');
+  const hqTask=nextFrameText();
+  upstreamSocket.write(encodeWebSocketFrame(JSON.stringify({
+    type:'error',headers:{'retry-after':'3600'},
+    error:{type:'usage_limit_reached',code:'usage_limit_reached',headers:{'retry-after':'3600'},
+      message:"You've hit your usage limit."},
+  })));
+  const hqFrame=JSON.parse(await hqTask);
+  assert.equal(hqFrame.headers['retry-after'],undefined);
+  assert.equal(hqFrame.error.headers['retry-after'],undefined);
+  const hqSummary=await captureEvent(events,row=>row.kind==='summary'&&row.turn_id==='turn-hq');
+  assert.equal(hqSummary.outcome,'hard_quota');
+  socket.destroy();
+  upstreamSocket?.destroy();
+});

@@ -45,10 +45,12 @@ function setup(t,{active=true,gate=null}={}){
   driver.transportReady=Promise.resolve();
   give({type:'ready',request_completion:'delivery_complete'});
   child.stdin.on('data',data=>{for(const row of data.toString().trim().split('\n'))wire.push(JSON.parse(row));});
+  let serial=0;
   const action=async(options={})=>{
-    driver.receive({id:'tool',method:'item/tool/call',params:{threadId:'operator',
+    const begin=wire.length;
+    driver.receive({id:'tool-'+(++serial),method:'item/tool/call',params:{threadId:'operator',turnId:driver.activeTurn,
       tool:'scapi_action',arguments:{op:'camera',args:{x:20,y:80},...options}}});
-    const match=row=>row.op===(options.op??'camera');
+    const match=(row,index)=>index>=begin&&row.op===(options.op??'camera');
     await until(()=>wire.some(match));
     return wire.find(match).id;
   };
@@ -59,6 +61,88 @@ function setup(t,{active=true,gate=null}={}){
   t.after(()=>{gate?.resolve({turnId:'acting'});child.stdin.destroy();child.stdout.destroy();child.stderr.destroy();});
   return {base,driver,rpc,submitted,calls,wire,diagnostics,interaction,give,action,reply};
 }
+
+const notify=(rpc,method,params)=>rpc.emit('message',{method,params:{threadId:'operator',...params}});
+function readReferences(rpc,count){
+  for(let id=1;id<=count;id++){
+    rpc.emit('message',{id,method:'item/tool/call',params:{
+      threadId:'operator',turnId:'acting',tool:'scapi_reference',arguments:{source:'manual',mode:'index'}}});
+    assert.equal(rpc.last.id,id);
+    assert.equal(rpc.last.result.success,true);
+  }
+}
+
+test('combat stays in the same turn across calls 28 and 29 with an empty reply and pending input',async t=>{
+  const gate=Promise.withResolvers();
+  const {rpc,driver,base,wire,submitted,action,give,reply}=setup(t,{gate});
+  notify(rpc,'turn/started',{turn:{id:'acting'}});
+  readReferences(rpc,27);
+  const id=await action({compact_feedback:true});
+  const battle=packet(40,snapshot(3000),{source:'events',update:'append',result:{event_count:2,events:[
+    {kind:'own_under_attack',sequence:1,observed_tick_ms:3000},
+    {kind:'visible_death',sequence:2,relation:'own',category:'unit',entity_token:'entity:1234567890abcdef',
+      name:'Zerg Hydralisk',observed_tick_ms:3000}]}});
+  give(battle);
+  await until(()=>submitted.length===1);
+  assert.equal(submitted[0].method,'turn/steer');
+  assert.equal(submitted[0].params.expectedTurnId,'acting');
+  const records=JSON.parse(submitted[0].params.input[0].text)[0].records;
+  assert.deepEqual(records.find(r=>r.source==='events').result.events.map(e=>e.kind),
+    ['own_under_attack','visible_death']);
+  reply(id);
+  await driver.actionTail;
+  const replies=[rpc.last];
+  // An empty message does not imply turn/completed. Keep the steer in flight.
+  notify(rpc,'item/completed',{turnId:'acting',item:{type:'agentMessage',id:'empty',text:''}});
+  const nextId=await action({op:'wait_until',args:{timeout_ms:250,event_kinds:['own_under_attack']}});
+  give({type:'response',id:nextId,result:{status:'woken',triggered_by:'event_kind',
+    command_sent:false,automatic_retry:false},feedback:{revision:3}});
+  give({type:'delivery_complete',id:nextId});
+  await driver.actionTail;
+  replies.push(rpc.last);
+  assert.equal(driver.activeTurn,'acting');
+  assert.equal(wire.some(x=>x.type==='delivery_ack'),false);
+  gate.resolve({turnId:'acting'});
+  await base.deliveryTail;
+  assert.deepEqual(wire.filter(x=>x.type==='delivery_ack'),[{type:'delivery_ack',delivery_id:'40'}]);
+  assert.deepEqual(submitted.map(x=>x.method),['turn/steer']);
+  assert.deepEqual(replies.map(x=>x.id),['tool-1','tool-2']);
+  const flagged=[];
+  for(const [i,{result}] of replies.entries()){
+    assert.equal(result.success,true);
+    const body=JSON.parse(result.contentItems[0].text);
+    assert.equal(body.result.status,i===0?'applied':'woken');
+    assert.equal(body.feedback.revision,3);
+    if(Object.hasOwn(body,'turn_checkpoint_recommended'))flagged.push(28+i);
+  }
+  assert.deepEqual(flagged,[]);
+});
+
+test('a completed quiet turn stays idle until a real observation starts one new turn',async t=>{
+  const {rpc,driver,base,wire,submitted,action,give,reply}=setup(t);
+  notify(rpc,'turn/started',{turn:{id:'acting'}});
+  give(packet(1,snapshot(1000)));
+  await base.deliveryTail;
+  readReferences(rpc,27);
+  const id=await action();
+  reply(id);
+  await driver.actionTail;
+  const body=JSON.parse(rpc.last.result.contentItems[0].text);
+  assert.equal(body.result.status,'applied');
+  notify(rpc,'turn/completed',{turn:{id:'acting',status:'completed'}});
+  assert.equal(driver.activeTurn,null);
+  // Wait past the old 250 ms restart even when the host is connected and idle.
+  await new Promise(resolve=>setTimeout(resolve,350));
+  await driver.inputTail;
+  assert.deepEqual(submitted.map(x=>x.method),['turn/steer']);
+  assert.equal(Object.hasOwn(body,'turn_checkpoint_recommended'),false);
+  give(packet(2,snapshot(2000)));
+  await base.deliveryTail;
+  assert.equal(driver.activeTurn,'new');
+  assert.deepEqual(submitted.map(x=>x.method),['turn/steer','turn/start']);
+  assert.equal(JSON.parse(submitted[1].params.input[0].text)[0].delivery_id,'2');
+  assert.deepEqual(wire.filter(x=>x.type==='delivery_ack').map(x=>x.delivery_id),['1','2']);
+});
 
 for(const gathering of ['mineral','gas']){
   test('operator routes one '+gathering+' worker selection without substituting a coordinate',async t=>{

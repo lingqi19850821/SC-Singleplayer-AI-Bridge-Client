@@ -23,7 +23,7 @@ from api_context import install_public_api
 
 install_public_api()
 from scapi.stage5 import Stage5
-from scapi.minimap_display import read_minimap_display
+import scapi.minimap_display as minimap_display
 from scapi.events import EventLog
 from scapi.lifecycle import Lifecycle
 from scapi.player_runtime import ReadyRuntime
@@ -143,6 +143,57 @@ def read_player_input(stream, incoming, eof, quiescing):
         # the earliest-priority EOF invalidates controls already in the queue.
         quiescing.set()
         incoming.put((-1,0,eof))
+
+
+class _PlayerInformation(AutomaticInformation):
+    """Pair player-visible markers with full, scheduled camera observations."""
+
+    def __init__(self, session):
+        super().__init__(session.runtime, session.outbox, session._publish_information)
+        self.session = session
+        self.marker_snapshot = None
+        self._marker_geometry = None
+
+    def _inspect_hints(self, now):
+        state = super()._inspect_hints(now)
+        # A pan can precede the first scheduling hint after a baseline. In that
+        # case the scheduler has no previous hint to compare with yet.
+        camera = (self.marker_snapshot or {}).get('camera')
+        if camera and self.schedule.can_sample and (
+                state.get('camera_x'), state.get('camera_y')) != (camera['x'], camera['y']):
+            self.marker_snapshot = None
+            self.schedule.static_at = self.next_due = self._next_continuous_due = 0.0
+        return state
+
+    def _record(self, records, source, result, **options):
+        super()._record(records, source, result, **options)
+        if source == 'minimap_geometry':
+            # Each full static scan already probes the minimap. Reuse that
+            # exact result, including its pre-capture palette. A lightweight
+            # unit read or an extra placement sample does not need a probe.
+            self._marker_geometry = result
+            return
+        if source != 'observe_view' or options.get('append'):
+            return
+        camera = (result.get('terrain') or {}).get('camera')
+        if result.get('status') != 'observed' or not camera:
+            self.marker_snapshot = None
+            return
+        if options.get('units_only'):
+            # Never capture pixels in the action interval/tail budget. Camera
+            # motion wakes the full terrain pass even when the roster is empty.
+            if self.marker_snapshot and self.marker_snapshot.get('camera') != camera:
+                self.marker_snapshot = None
+            return
+        geometry, self._marker_geometry = self._marker_geometry, None
+        if geometry is None:
+            return
+        # A stationary camera can gain or lose a mark without any change to
+        # observe_view. Sample even when super() generated no roster patch.
+        snapshot = self.session._view_minimap_markers(result, camera, geometry)
+        if snapshot is not None and snapshot != self.marker_snapshot:
+            records.append({'source':'view_minimap_markers', 'update':'replace',
+                            'result':dict(snapshot, observed_tick_ms=result.get('observed_tick_ms'))})
 
 
 class PlayerSession:
@@ -1047,6 +1098,11 @@ class PlayerSession:
                                                 'result':r.get('_delivery_result',r['result'])}
                                                for r in records]},
                             advances,handoff_receipts)
+        for record in records:
+            if record['source'] == 'view_minimap_markers':
+                # Deduplicate only after the actual durable outbox handoff.
+                self.automatic.marker_snapshot = {k:v for k,v in record['result'].items()
+                                                  if k != 'observed_tick_ms'}
         if getattr(self, '_chain_event_rows', None) is not None:
             for record in records:
                 if record['source']=='events':
@@ -1244,7 +1300,7 @@ class PlayerSession:
             # consumer after the normal worker has taken this exact episode.
             write_new(self.evidence/'worker-owned.json',{'session':expected,'run_id':self.run_id,
                 'capture_generation':capture['capture_generation'],'invocation':str(self.invocation)})
-        self.automatic = AutomaticInformation(self.runtime, self.outbox, self._publish_information)
+        self.automatic = _PlayerInformation(self)
         self.automatic.configure(self._health_snapshot, calm_interval_ms=self.calm_scan_interval_ms)
         self.lifecycle.db.execute('''CREATE TABLE IF NOT EXISTS automatic_owner_v1(
             profile TEXT PRIMARY KEY,config TEXT NOT NULL,evidence TEXT NOT NULL,store_identity TEXT NOT NULL)''')
@@ -1551,6 +1607,57 @@ class PlayerSession:
                 'width':32*state['width_tiles']-state['camera_max_x'],
                 'height':32*state['height_tiles']-state['camera_max_y']}
 
+    def _view_minimap_markers(self, view, camera, geometry):
+        read = getattr(minimap_display, 'read_viewport_candidates', None)
+        if (not callable(read) or self._is_quiescing() or self._has_priority_input()
+                or self._handoff_blocked() or self._protection_blocked()):
+            return None
+        try:
+            target = self._minimap_binding()
+            api = self.runtime.api
+            generation = self._arming_capture['capture_generation']
+            def palette():
+                # Confirm against the live color table without submitting
+                # another command to the action/observation mailbox.
+                from scapi.player_slots import read_current_player_colors
+                return read_current_player_colors(api._client, api._client.peek())
+            def current():
+                return (not self._has_priority_input() and self.runtime.api is api
+                        and self._minimap_binding() == target and self._minimap_camera() == camera
+                        and self._capture(self.episode, self.current_session, self.run_id)['capture_generation'] == generation
+                        and exact_game_foreground(target))
+            # Use the already sampled terrain. Never take another mailbox
+            # observation or treat a historical point as a present-day mark.
+            viewport = {'camera':camera, 'terrain_cells':view['terrain'].get('cells', []),
+                        'confirm_current':current}
+            with contextlib.ExitStack() as stack:
+                try:
+                    store = self._appearance_store()
+                    stack.callback(store.close)
+                    viewport.update(appearance_store=store, allowed_names=self._learned_building_names(api))
+                except (OSError, sqlite3.Error):
+                    # An unavailable optional name index must not hide pixels.
+                    pass
+                snapshot = read(target, geometry, capture=capture_game_frame, viewport=viewport,
+                                confirm_player_colors=palette)
+            if snapshot.get('status') == 'observed' and snapshot.get('camera') == camera:
+                return snapshot
+        except (ValueError, RuntimeError, KeyError, OSError, sqlite3.Error) as exc:
+            self._private({'view_minimap_markers_unavailable':type(exc).__name__})
+        if self._is_quiescing() or self._has_priority_input():
+            return None
+        return {'status':'unavailable','reason':'current_viewport_unavailable','camera':camera}
+
+    @staticmethod
+    def _learned_building_names(api):
+        names = set()
+        knowledge = api._knowledge
+        for schema in knowledge._learning_schemas():
+            if knowledge._learning_table_exists(schema, 'learned_unit_name_v1'):
+                names.update(name for (name,) in knowledge.db.execute(
+                    f'SELECT name FROM {schema}.learned_unit_name_v1 WHERE kind BETWEEN 0 AND 227'))
+        return names
+
     def _minimap_viewport(self, target, store, remembered):
         api = self.runtime.api
         camera = self._minimap_camera()
@@ -1574,11 +1681,7 @@ class PlayerSession:
         # in earlier missions. Use only this profile's attached learned-name
         # tables; a name alone never labels a minimap dot or identifies a sprite.
         names = {row['name'] for row in named}
-        knowledge = api._knowledge
-        for schema in knowledge._learning_schemas():
-            if knowledge._learning_table_exists(schema, 'learned_unit_name_v1'):
-                names.update(name for (name,) in knowledge.db.execute(
-                    f'SELECT name FROM {schema}.learned_unit_name_v1 WHERE kind BETWEEN 0 AND 227'))
+        names.update(self._learned_building_names(api))
         def current():
             return self._minimap_binding() == target and self._minimap_camera() == camera
         return {'camera':camera, 'visible_buildings':named, 'remembered_buildings':remembered,
@@ -1648,7 +1751,7 @@ class PlayerSession:
                 color_check = {}
                 if geometry.get('player_colors', {}).get('status') == 'observed':
                     color_check['confirm_player_colors'] = lambda: api.minimap_geometry().get('player_colors')
-                display = read_minimap_display(target, geometry, capture=capture_game_frame,
+                display = minimap_display.read_minimap_display(target, geometry, capture=capture_game_frame,
                                                viewport=viewport, **color_check)
                 if viewport and not viewport['confirm_current']():
                     raise ValueError('minimap_camera_changed')
@@ -1911,7 +2014,7 @@ class PlayerSession:
             self._handoff_run_ref=None
             self._handoff_briefing=None
             self._handoff_baseline=False
-        self.automatic = AutomaticInformation(self.runtime,self.outbox,self._publish_information)
+        self.automatic = _PlayerInformation(self)
         self.automatic.configure(self._health_snapshot, calm_interval_ms=self.calm_scan_interval_ms)
         self._publish_context()
         self._startup()

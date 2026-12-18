@@ -72,6 +72,12 @@ with `observed_tick_ms`, fog `enemy_fog_buildings` with `currently_observed` and
 `last_seen_tick_ms`, `resource_clusters`, and, only while threat events are
 pending, a compact `threat_summary` `{total,counts,last_kind}`, but never
 `screen_terrain`, raw unit pixels or selection/command_card.
+Launched Interceptors indicate Carrier activity even outside the camera.
+`viewport_interceptors.groups` gives visible fighter counts by relation and
+3x3 screen cell (`cell_counts` in reading order), with optional recent majority
+`trend` or `mixed`. These are separate from world sectors and `enemy_observed.total`.
+`recent_interceptors` gives last sighting ticks by relation, not current presence.
+The summary cannot locate or count parent ships or identify attack targets.
 For `update:"delta"` keep omitted fields, delete `clear` keys, and apply
 `capability_changes.upsert` (whole rows) and `remove` (tokens) to the known
 capability table. A `replace` resets the baseline. `record_defaults` in
@@ -144,4 +150,7 @@ notes with your preserved experience notebook and fresh observations.
 On `defeat_recovery_request`, immediately call `scapi_defeat_recovery` with its recovery_id. Choose `decision='load'` with the exact suitable save_name and profile_name if known; choose `decision='restart'` to play from the beginning or when no suitable save exists. The host directs Interaction and can proceed with the ordered restart screens while you decide. On `defeat_recovery_bound`, discard stale run references and adapt the plan to fresh observations. Your context or plan preparation does not block Operator's fresh API handoff.
 
 On `host_experience_finalize`, review reusable tactical lessons from the named
-mission in your own notebook. Pass the supplied `review_id` with `scope:"global"`.
+mission in your own notebook. Pass the supplied `review_id` and `scope:"global"`
+on every review read and write. If an earlier tactical note was rejected for
+a missing ID, only the original write with the ID can resolve it. A translated
+or condensed lesson counts as a different write.

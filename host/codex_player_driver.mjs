@@ -111,7 +111,7 @@ export class AppServerRpc extends EventEmitter {
   respond(id,result) {this.send({id,result});}
   async initialize() {
     const result=await this.request('initialize',{
-      clientInfo:{name:'scapi',title:'SCAPI Beta',version:'0.1.0-beta.4'},
+      clientInfo:{name:'scapi',title:'SCAPI Beta',version:'0.1.0-beta.5'},
       capabilities:{experimentalApi:true,explicitGatewayOauth:true,mcpServerOpenaiFormElicitation:true}});
     this.notify('initialized');return result;
   }
@@ -142,12 +142,10 @@ export class CodexPlayerDriver extends EventEmitter {
     rejectModelSelection(options,'driver options');
     const {onHostNotice,connectHost=connectLeanPlayer,actionIntervalMs=334,
       compactionTimeoutMs=180000,preservedPauseCheckMs=1000,ownsRpc=true,compactModelInput=false,
-      turnCheckpointCalls=28,checkpointResumeDelayMs=250,tacticalOwnsMenu=()=>false}=options;
+      tacticalOwnsMenu=()=>false}=options;
     if(typeof ownsRpc!=='boolean')throw new Error('ownsRpc must be a boolean');
     if(typeof compactModelInput!=='boolean')throw new Error('compactModelInput must be a boolean');
     this.compactModelInput=compactModelInput;
-    this.turnCheckpointCalls=turnCheckpointCalls;this.checkpointResumeDelayMs=checkpointResumeDelayMs;
-    this.turnToolCalls=0;this.checkpointRequestedTurn=null;this.checkpointResumeTimer=null;
     if(!Number.isFinite(actionIntervalMs)||actionIntervalMs<334)
       throw new Error('actionIntervalMs must preserve the native minimum of 334ms');
     this.actionIntervalMs=actionIntervalMs;this.lastActionDispatch=null;this.actionPace=null;
@@ -168,29 +166,9 @@ export class CodexPlayerDriver extends EventEmitter {
     rpc.on('failure',this.rpcFailureListener);
     rpc.on('message',this.rpcMessageListener);
   }
-  clearCheckpointResume() {
-    if(this.checkpointResumeTimer)clearTimeout(this.checkpointResumeTimer);
-    this.checkpointResumeTimer=null;
-  }
-  armCheckpointResume(turnId) {
-    this.clearCheckpointResume();
-    if(turnId==null)return;
-    const timer=setTimeout(()=>{
-      if(this.checkpointResumeTimer!==timer)return;
-      this.checkpointResumeTimer=null;
-      if(this.activeTurn)return;
-      if(this.transport&&this.hostRun&&!this.closing&&!this.failed&&!this.compaction&&
-          !this.nativeControlSuspended&&(!this.protection||this.protection.phase==='resumed'))
-        this.deliver(JSON.stringify([{type:'turn_checkpoint_continue',run_ref:this.hostRun,
-          message:'Turn checkpoint complete; continue autonomous execution from current state.'}])).catch(()=>{});
-    },this.checkpointResumeDelayMs);
-    timer.unref?.();
-    this.checkpointResumeTimer=timer;
-  }
   fail(error) {
     if(typeof error?.message==='string')error.message=safeErrorValue(error.message);
     if(!this.failed){this.failed=error;this.emit('failure',error);}
-    this.clearCheckpointResume();this.checkpointRequestedTurn=null;
     this.releaseCompaction();
     if(this.protection?.readyTimer)clearTimeout(this.protection.readyTimer);
     this.stopPreservedPauseWatch();
@@ -247,7 +225,6 @@ export class CodexPlayerDriver extends EventEmitter {
       gameplay_allowed:false,automatic_retry:false};
   }
   deferNativeControl(protection,phase,extra={},result={}) {
-    this.clearCheckpointResume();this.checkpointRequestedTurn=null;
     this.nativeControlSuspended=true;
     protection.phase='deferred';protection.deferredControl={phase,extra};
     if(protection.readyTimer)clearTimeout(protection.readyTimer);
@@ -264,7 +241,6 @@ export class CodexPlayerDriver extends EventEmitter {
     return this.protection?.phase==='deferred'&&this.protection.tacticalCu===true;
   }
   suspendNativeControl() {
-    this.clearCheckpointResume();this.checkpointRequestedTurn=null;
     this.nativeControlSuspended=true;this.nativeControlRevision=(this.nativeControlRevision??0)+1;
     this.stopPreservedPauseWatch();
     if(this.protection&&this.protection.phase!=='resumed'&&!this.tacticalCompactionDeferred())
@@ -335,7 +311,6 @@ export class CodexPlayerDriver extends EventEmitter {
     p.pauseWatchTimer.unref?.();
   }
   startCompaction(p,{late=false}={}) {
-    this.clearCheckpointResume();this.checkpointRequestedTurn=null;
     if(typeof p.item?.id!=='string'||!p.item.id) {this.fail(new Error('compaction item identity missing'));return;}
     if(this.compaction?.id===p.item.id||this.seenCompactions.has(p.item.id))return;
     this.seenCompactions.add(p.item.id);
@@ -559,19 +534,6 @@ export class CodexPlayerDriver extends EventEmitter {
       submitted_ms:write?.at??null,monotonic_ms:performance.now()});
   }
   replyAction(message,result) {
-    if(this.turnCheckpointCalls>0&&this.turnToolCalls>=this.turnCheckpointCalls&&
-        message.params?.tool==='scapi_action'&&result?.success===true) {
-      this.checkpointRequestedTurn=this.activeTurn;
-      const contentItems=Array.isArray(result.contentItems)?result.contentItems.map(item=>{
-        if(!item||typeof item.text!=='string')return item;
-        try {
-          const payload=JSON.parse(item.text);
-          if(!payload||typeof payload!=='object'||Array.isArray(payload))return item;
-          return {...item,text:JSON.stringify({...payload,turn_checkpoint_recommended:true})};
-        } catch {return item;}
-      }):result.contentItems;
-      result={...result,contentItems};
-    }
     this.rpc.respond(message.id,result);
     this.actionTiming(message,'rpc_result_sent');
   }
@@ -683,7 +645,7 @@ export class CodexPlayerDriver extends EventEmitter {
     if(/raw/i.test(message.method)||['reasoning','message','function_call_output','custom_tool_call_output'].includes(p.item?.type))
       return;
     if(message.method==='turn/started') {
-      this.clearCheckpointResume();this.turnToolCalls=0;this.activeTurn=p.turn.id;
+      this.activeTurn=p.turn.id;
     }
     if(message.method==='item/started'&&p.item?.type==='contextCompaction') {
       this.startCompaction(p);
@@ -706,7 +668,6 @@ export class CodexPlayerDriver extends EventEmitter {
       }
     }
     if(message.method==='turn/completed') {
-      this.turnToolCalls=0;
       this.lastCompletedTurn=p.turn.id;
       if(this.activeTurn===p.turn.id)this.activeTurn=null;
       this.diagnose('turn_completed',{threadId:p.threadId,turnId:p.turn.id,status:p.turn.status,
@@ -718,16 +679,10 @@ export class CodexPlayerDriver extends EventEmitter {
       }
       if(p.turn.status==='completed'&&this.compaction)
         this.fail(new Error('turn completed without matching compaction completion; protection retained'));
-      if(p.turn.status==='completed'&&this.checkpointRequestedTurn!==null&&
-          this.checkpointRequestedTurn===p.turn.id) {
-        this.checkpointRequestedTurn=null;
-        this.armCheckpointResume(p.turn.id);
-      }
     }
     if(message.method==='item/tool/call') {
       this.diagnose('public_tool_call',{callId:message.id??null,tool:p.tool,namespace:p.namespace??null,
         arguments:p.arguments});
-      if(p.tool==='scapi_action'||p.tool==='scapi_reference')this.turnToolCalls++;
       if(p.tool==='scapi_context_ready'&&(p.namespace==null||p.namespace==='')) {
         this.readyForContext(message);return;
       }
@@ -866,9 +821,6 @@ export class CodexPlayerDriver extends EventEmitter {
         text=encodeInformationInput(incomingMessages);
       }
     }catch(error){return Promise.reject(error);}
-    // Any real model input cancels a pending checkpoint resume: the automatic
-    // observation path, not a host nudge, should own the next turn when it can.
-    if(!filteredEmpty)this.clearCheckpointResume();
     // Once close() owns the driver, no later caller may enqueue more model
     // input behind a still-running tail. Queued work that already entered the
     // tail is checked again immediately before every turn/start or turn/steer.
@@ -894,7 +846,6 @@ export class CodexPlayerDriver extends EventEmitter {
         // Host identity is known before model acceptance. Compaction triggered
         // by the first input must not let a connected session arm unprotected
         // merely because its staged model cache has not committed yet.
-        if(this.hostRun&&liveRun!==this.hostRun)this.checkpointRequestedTurn=null;
         this.hostRun=liveRun;
       }
       while(this.compaction){
@@ -1034,11 +985,9 @@ export class CodexPlayerDriver extends EventEmitter {
     return this.transportReady;
   }
   disconnect() {
-    this.clearCheckpointResume();this.checkpointRequestedTurn=null;
     return this.gameHostBinding?this.retireGameHost():Promise.resolve({status:'disconnected'});
   }
   retireGameHost({transport=this.transport}={}) {
-    this.clearCheckpointResume();this.checkpointRequestedTurn=null;
     if(this.closing||this.failed)return Promise.reject(new Error('cannot retire a closing or failed player driver'));
     const binding=this.gameHostBinding;
     if(!binding||!transport||transport!==this.transport||transport!==binding.transport)
@@ -1069,7 +1018,7 @@ export class CodexPlayerDriver extends EventEmitter {
       this.compactionGeneration=(this.compactionGeneration??0)+1;
       this.transport=null;this.transportReady=null;this.hostCleanup=null;this.gameHostBinding=null;
       this.informationState=new PlayerInformationState();this.hostRun=null;this.lastReceipt=null;
-      this.feedbackRun=null;this.feedbackRevisions={};this.inFlightInformation=null;this.turnToolCalls=0;
+      this.feedbackRun=null;this.feedbackRevisions={};this.inFlightInformation=null;
       this.needsInformationRebase=false;this.informationRebaseSources=null;
       this.lastActionDispatch=null;this.lastActionResolution=null;this.activeToolCall=null;
       this.diagnose('game_episode_retired',{native_cleanup_verified:true});
@@ -1081,12 +1030,11 @@ export class CodexPlayerDriver extends EventEmitter {
   close() {
     if(this.closeTask)return this.closeTask;
     this.closing=true;
-    this.clearCheckpointResume();this.checkpointRequestedTurn=null;
     this.closeTask=this._close();
     return this.closeTask;
   }
   async _close() {
-    this.clearCheckpointResume();this.stopPreservedPauseWatch();
+    this.stopPreservedPauseWatch();
     if(this.protection?.readyTimer)clearTimeout(this.protection.readyTimer);
     this.releaseCompaction();
     this.releaseActionPace();

@@ -309,6 +309,25 @@ class PublicDesktopTests(unittest.TestCase):
         self.assertEqual(self.window.diagnostics.toPlainText(), "")
         self.assertEqual(self.backend.requests, [])
 
+    def test_invisible_format_separators_are_not_reply_text(self):
+        send = self.backend.event.emit
+        reply = {"event": "assistant", "role": "tactics", "phase": "final_answer"}
+        send({**reply, "text": "\u2063\n" * 1751 + "\u2063"})
+        send({**reply, "text": "\u2063\n"})
+        send({**reply, "text": "\u200b\r\n\u2005\r\n"})
+        self.assertEqual(self.window.chat.toPlainText().splitlines(), [
+            "[System] Tactics sent more line breaks than text characters (1751 vs. 0).",
+            "[System] Tactics sent more line breaks than text characters (1 vs. 0).",
+            "[System] Tactics sent more line breaks than text characters (2 vs. 0).",
+        ])
+        self.assertEqual(self.window.diagnostics.toPlainText(), "")
+        send({**reply, "text": "甲\u2063\n"})
+        send({**reply, "text": "\u2063\nx\n"})
+        self.assertEqual(self.window.chat.toPlainText().count("[System]"), 4)
+        self.assertIn("(2 vs. 1)", self.window.chat.toPlainText())
+        self.assertIn("甲\u2063", self.window.diagnostics.toPlainText())
+        self.assertIn("\u2063\nx\n", self.window.diagnostics.toPlainText())
+
     def test_chat_ignores_equal_counts_normal_text_and_non_replies(self):
         send = self.backend.event.emit
         reply = {"event": "assistant", "role": "interaction"}
@@ -339,6 +358,51 @@ class PublicDesktopTests(unittest.TestCase):
                 "request_id": language, "phase": "waiting", "attempt": 1, "elapsed_ms": 0})
             self.backend.event.emit({"event": "assistant", "role": "interaction", "text": r"好\n\n"})
             self.assertEqual(self.window.chat.toPlainText().splitlines()[-3:], [notice, r"交流：好\n\n", ratio])
+
+    def test_review_error_and_independent_results_follow_the_chat_language(self):
+        send = self.backend.event.emit
+        event = {"event": "assistant", "role": "interaction", "phase": "final_answer"}
+        issue = {"where": "本局", "role": "战术组", "status": "复盘遇到问题",
+                 "problem": "这次写入缺少复盘编号，未保存，可在本回合补交"}
+        parts = [["{where}{role}{status}。{problem}。", issue],
+                 ["{waiting}仍在复盘。", {"waiting": "操作组"}], ["此时接管可能中断复盘。"]]
+        summary = [["本局"], ["复盘仅部分完成，确认保存 {written} 项经验变更。", {"written": 4}],
+                   ["{role}{status}，已保存 {written} 项。", {"role": "交流组", "status": "已完成复盘", "written": 1}],
+                   ["{role}{status}，已保存 {written} 项。", {"role": "战术组", "status": "复盘失败", "written": 1}],
+                   ["有 {missing} 项因缺少复盘编号未保存，尚无补交成功回执。", {"missing": 1}],
+                   ["{role}{status}，已保存 {written} 项。", {"role": "操作组", "status": "复盘中断", "written": 2}]]
+        def notice(source, phrases):
+            body = "".join(part[0].format(**part[1]) if len(part) == 2 else part[0] for part in phrases)
+            send({**event, "source": source, "review_parts": phrases, "text": body})
+            return self.window.chat.toPlainText().splitlines()[-1]
+        for language, warning, results in (
+            ("en", ("Tactics", "review ID", "Review still in progress for Operator", "interrupt"),
+             ("4", "Interaction finished", "Tactics failed", "Missing review ID", "Operator was interrupted", "2")),
+            ("zh-Hant", ("戰術組", "編號", "未儲存", "操作組仍在復盤", "接管可能中斷"),
+             ("4 項", "交流組已完成", "戰術組復盤失敗", "未儲存", "操作組復盤中斷", "2 項")),
+            ("zh-Hans", ("战术组", "编号", "未保存", "操作组仍在复盘", "接管可能中断"),
+             ("4 项", "交流组已完成", "战术组复盘失败", "未保存", "操作组复盘中断", "2 项")),
+        ):
+            self.window.preferences = replace(self.window.preferences, language=language)
+            self.window.apply_preferences()
+            first = notice("experience_finalize_error", parts)
+            last = notice("experience_finalize_completed", summary)
+            for word in warning:
+                self.assertIn(word, first)
+            for word in results:
+                self.assertIn(word, last)
+        self.assertEqual(self.window.diagnostics.toPlainText(), "")
+        self.assertEqual(self.backend.requests, [])
+
+    def test_review_fallback_preserves_legacy_host_messages_and_model_prose(self):
+        send = self.backend.event.emit
+        event = {"event": "assistant", "role": "interaction", "text": "原文不变"}
+        for parts in (None, [], [["新版本消息"]], [["{waiting}仍在复盘。"]], [[{}]], [["现在可以安全关闭。"]]):
+            send({**event, "source": "experience_finalize_error", "review_parts": parts})
+        send({**event, "review_parts": [["现在可以安全关闭。"]]})
+        send({**event, "source": "session_supervisor", "review_parts": [["现在可以安全关闭。"]]})
+        self.assertEqual(self.window.chat.toPlainText().count("原文不变"), 8)
+        self.assertNotIn("close safely", self.window.chat.toPlainText())
 
     def test_hot_switch_preserves_session_draft_and_role_selections(self):
         window = self.window

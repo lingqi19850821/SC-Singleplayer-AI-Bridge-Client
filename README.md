@@ -18,8 +18,6 @@ The [game API](https://github.com/lingqi19850821/SC-Singleplayer-AI-Bridge) lets
 
 **Two Windows x64 PCs on the same LAN · Build from source.** You supply the game, the API and a Codex account with model access.
 
-The [VirusTotal URL report](https://www.virustotal.com/gui/url/f9db17a48b20d8b35e9de62ba7fba85a00050e49f3165f0cff1e8fc957e2f966) covers only this repository’s GitHub address. Scan source files, archives and executables separately.
-
 ### How the team plays
 
 **Interaction** talks to you, reads the briefing and uses Computer Use to navigate menus with your permission. **Tactics** plans the mission from situation reports. **Operator** moves the camera, selects units, issues orders and checks the results through the API.
@@ -86,7 +84,7 @@ To pause, ask Interaction to open the game menu. Wait for the menu to appear and
 
 ### Limits, cost and data
 
-- **Compatibility.** Mod support is unverified. Build the native bridge and loaders from the same `v66` API revision you use with Host. Older `v65` builds can lack newer observations.
+- **Compatibility.** Mod support is unverified. Build the native bridge and loaders from the same `v67` API revision you use with Host. Older `v66` builds can lack newer observations.
 - Three concurrent sessions share account limits. Long games can trigger context compaction or rate-limit waits. Host can pause play to protect the Operator during compaction. There is no reliable fixed cost per mission.
 - The game PC sends role inputs, including relevant text and screen content, to the model service. Local history can contain chats, logs and screen captures. By default, the public version of Host starts cleanup at **1,024 MiB** of eligible history. Review **Settings… → History…** on Desktop. Saves, recovery data, knowledge and experience are protected from that cleanup.
 - [Local experience search](packaging/RAG_MODELS.md) uses a CPU model on Host. If it is unavailable, keyword search remains available. Voice input is optional. [Whisper Desktop](https://github.com/AtomicError/whisper-desktop/releases/tag/v3.0.1) and its [multilingual model](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-large-v3.bin) transcribe locally on the controller. Review the draft before sending it to Interaction.
@@ -122,8 +120,6 @@ To pause, ask Interaction to open the game menu. Wait for the menu to appear and
 [游戏 API](https://github.com/lingqi19850821/SC-Singleplayer-AI-Bridge) 提供观察战场和操作游戏的接口。**SC Singleplayer AI Bridge Client** 提供运行三个角色的宿主程序 **Host**，以及让你与 AI 对话、查看决策过程的图形界面 **Desktop**。
 
 **同一局域网内的两台 Windows x64 电脑 · 从源码构建。** 你需要自备游戏、API 和可用的 Codex 账号。
-
-[VirusTotal 网址检测报告](https://www.virustotal.com/gui/url/f9db17a48b20d8b35e9de62ba7fba85a00050e49f3165f0cff1e8fc957e2f966) 仅针对本仓库的 GitHub 网址。源码、压缩包和可执行文件需单独扫描。
 
 ### 核心特性
 
@@ -189,7 +185,7 @@ Desktop  ←── 局域网配对 ──→  Host  ←──→  Codex（三个
 
 ### 已知限制、消耗与数据
 
-- **版本兼容。** MOD 兼容性未经验证。请用 Host 所选的 `v66` API 源码编译配套的原生桥和加载器。较早的 `v65` 构建可能缺少新观察能力。
+- **版本兼容。** MOD 兼容性未经验证。请用 Host 所选的 `v67` API 源码编译配套的原生桥和加载器。较早的 `v66` 构建可能缺少新观察能力。
 - 三个角色并行使用账号额度。长局可能遇到上下文压缩或限流等待。操作角色压缩上下文期间，Host 可能暂停游戏。每关没有可靠的固定费用估计。
 - 游戏电脑会将角色需要的文字、画面等输入发送给模型服务。本地历史可能包含对话、日志和画面截图。公开版 Host 默认在可清理历史达到 **1,024 MiB** 时启动清理。可在 Desktop 的「设置… → 历史记录…」查看。存档、恢复数据、知识和经验不在清理范围内。
 - [本地经验检索](packaging/RAG_MODELS.md)在 Host 上使用 CPU 模型，模型不可用时仍可用关键词查询。语音输入可选。[Whisper Desktop](https://github.com/AtomicError/whisper-desktop/releases/tag/v3.0.1) 和[多语种模型](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-large-v3.bin)在操作电脑上本地转写。核对草稿后再发给交流角色。
@@ -225,8 +221,6 @@ Desktop  ←── 局域网配对 ──→  Host  ←──→  Codex（三个
 [遊戲 API](https://github.com/lingqi19850821/SC-Singleplayer-AI-Bridge) 提供觀察戰場和操作遊戲的介面。**SC Singleplayer AI Bridge Client** 提供執行三個角色的主機程式 **Host**，以及讓你與 AI 對話、查看決策過程的圖形介面 **Desktop**。
 
 **同一區域網路內的兩台 Windows x64 電腦 · 從原始碼建置。** 你需要自備遊戲、API 和可用的 Codex 帳號。
-
-[VirusTotal 網址檢測報告](https://www.virustotal.com/gui/url/f9db17a48b20d8b35e9de62ba7fba85a00050e49f3165f0cff1e8fc957e2f966) 僅針對本儲存庫的 GitHub 網址。原始碼、壓縮檔和執行檔需另行掃描。
 
 ### 核心功能
 
@@ -292,7 +286,7 @@ Desktop  ←─ 區域網路配對 ─→  Host  ←──→  Codex（三個角
 
 ### 已知限制、用量與資料
 
-- **版本相容性。** MOD 相容性未經驗證。請用 Host 所選的 `v66` API 原始碼編譯配套的原生橋接程式和載入器。較早的 `v65` 版本可能缺少新的觀察能力。
+- **版本相容性。** MOD 相容性未經驗證。請用 Host 所選的 `v67` API 原始碼編譯配套的原生橋接程式和載入器。較早的 `v66` 版本可能缺少新的觀察能力。
 - 三個角色同時使用帳號額度。長時間遊玩可能遇到上下文壓縮或流量限制。操作角色壓縮上下文期間，Host 可能會暫停遊戲。每關沒有可靠的固定費用估計。
 - 遊戲電腦會將角色需要的文字、畫面等輸入傳送給模型服務。本機歷史記錄可能包含對話、日誌和螢幕擷取畫面。公開版 Host 預設在可清理的歷史記錄達到 **1,024 MiB** 時開始清理。可在 Desktop 的「設定… → 歷史記錄…」查看。存檔、復原資料、知識和經驗不在清理範圍內。
 - [本機經驗搜尋](packaging/RAG_MODELS.md)在 Host 上使用 CPU 模型，模型無法使用時仍可用關鍵字查詢。語音輸入為選用功能。[Whisper Desktop](https://github.com/AtomicError/whisper-desktop/releases/tag/v3.0.1) 和[多語言模型](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-large-v3.bin)在操作電腦上進行本機轉錄。核對草稿後再傳給交流角色。

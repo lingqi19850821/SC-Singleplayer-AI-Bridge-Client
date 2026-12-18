@@ -6,6 +6,8 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {RoleInput,SerializedTransport,ThreeRoleClient} from '../coordinator.mjs';
 import {SessionSupervisor} from '../session_supervisor.mjs';
+import {rolePrompt,roleTools} from '../protocol.mjs';
+import {readPlayerReference} from '../player_reference.mjs';
 
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -86,6 +88,130 @@ function completeRole(client,role,turnId){
   client.receive({method:'turn/completed',params:{threadId:role,
     turn:{id:turnId,status:'completed'}}});
 }
+
+test('review guidance reaches every role through the live prompt, tool, manual and terminal message',async t=>{
+  const client=await makeClient(t);
+  const {deliveries}=installTerminalRoles(client,{record:false});
+  client.runRef='current:1';
+  const review=client.startExperienceFinalize({outcome:'victory',episode_id:'episode'});
+  await tick();
+  const manual=readPlayerReference({mode:'topic',query:'authored-experience'});
+  assert.equal(manual.status,'ok');
+  for(const role of roles){
+    const msg=deliveries[role][0];
+    assert.equal(msg.review_id,review.review_id);
+    const tool=roleTools(role).find(tool=>tool.name==='scapi_experience');
+    for(const text of [manual.excerpts[0].text,rolePrompt(role),tool.inputSchema.properties.review_id.description,msg.instruction]){
+      for(const word of ['experience_review_id_required','operation','entry_id','content','scope','global'])
+        assert.ok(text.includes(word),role+' lacks '+word);
+    }
+    assert.match(msg.instruction,/未写入.*原样.*另写/);
+    completeRole(client,role,review.roles[role].expected_turn_id);
+  }
+  assert.equal((await review.done).all_completed,true);
+});
+
+test('late review instructions, another saved lesson and manual interruption retain three independent results',async t=>{
+  const client=await makeClient(t);
+  const {states}=installTerminalRoles(client,{record:false});
+  states.tactics.activeTurn='in-flight';
+  client.runRef='current:1';
+  const review=client.startExperienceFinalize({outcome:'victory',episode_id:'episode'});
+  await tick();
+  const save=(role,content,includeID=true)=>client.experienceCall(role,review.roles[role].expected_turn_id,
+    {operation:'record',scope:'global',content,...(includeID?{review_id:review.review_id}:{})});
+  const done=role=>completeRole(client,role,review.roles[role].expected_turn_id);
+  assert.equal((await save('interaction','story')).written,true);
+  done('interaction');
+  const refused=await save('tactics','original lesson',false);
+  assert.equal(refused.reason,'experience_review_id_required');
+  assert.equal(refused.automatic_retry,false);
+  assert.equal(refused.written,false);
+  assert.match(refused.instruction,/operation.*entry_id.*content.*review_id/);
+  const errors=()=>client.events.filter(e=>e.source==='experience_finalize_error');
+  assert.match(errors()[0].text,/战术组.*编号.*未保存.*操作组仍在复盘/);
+  assert.doesNotMatch(errors()[0].text,/交流组仍在|进入下一关|安全关闭/);
+  assert.equal((await save('tactics','另一条经验')).written,true);
+  done('tactics');
+  assert.equal(review.roles.tactics.reason,'review_id_missing');
+  assert.equal(review.roles.operator.done,false);
+  assert.equal(review.status,'running');
+  assert.equal((await save('operator','first action')).written,true);
+  assert.equal((await save('operator','second action')).written,true);
+  client.session={episodeId:'episode',phase:'ending_episode'};
+  client.receive({method:'turn/completed',params:{threadId:'operator',
+    turn:{id:review.roles.operator.expected_turn_id,status:'interrupted'}}});
+  const result=await review.done;
+  assert.equal(result.all_completed,false);
+  assert.deepEqual(roles.map(role=>[result.roles[role].status,result.roles[role].written]),
+    [['completed',1],['failed',1],['interrupted',2]]);
+  assert.equal(result.roles.tactics.failed_writes,0);
+  assert.equal(client.rows.filter(row=>row.type==='experience_finalize_write_receipt').length,4);
+  assert.match(errors().at(-1).text,/操作组复盘中断/);
+  assert.doesNotMatch(errors().at(-1).text,/仍在复盘/);
+  const end=client.events.find(e=>e.source==='experience_finalize_completed');
+  assert.match(end.text,/仅部分完成.*确认保存 4 项/);
+  assert.match(end.text,/交流组已完成复盘.*1 项/);
+  assert.match(end.text,/战术组复盘失败.*1 项.*编号.*未保存/);
+  assert.match(end.text,/操作组复盘中断.*2 项/);
+  assert.doesNotMatch(end.text,/另一条经验|original lesson|进入下一关|安全关闭|仍在复盘/);
+  assert.ok(end.review_parts.length);
+  assert.equal(client.rows.find(row=>row.type==='experience_finalize_player_notified').data.player_message,end.text);
+});
+
+test('an exact write correction clears the rejected request for each group without automatic replay',async t=>{
+  for(const role of roles){
+    const client=await makeClient(t);
+    installTerminalRoles(client,{record:false});
+    client.runRef='current:1';
+    const review=client.startExperienceFinalize({outcome:'victory',episode_id:'episode'});
+    await tick();
+    const args={operation:'revise',scope:'global',entry_id:'entry-a',content:'original\n正文'};
+    const submit=data=>client.experienceCall(role,review.roles[role].expected_turn_id,data);
+    assert.equal((await submit(args)).written,false);
+    assert.equal((await submit(args)).written,false);
+    assert.equal(client.events.filter(e=>e.source==='experience_finalize_error').length,1);
+    const warning=client.events.find(e=>e.source==='experience_finalize_error');
+    const others={interaction:'战术组和操作组',operator:'交流组和战术组',tactics:'交流组和操作组'};
+    assert.ok(warning.text.includes(others[role]+'仍在复盘'));
+    assert.ok(!JSON.stringify(warning).includes('entry-a'));
+    assert.equal(client.rows.some(row=>row.type==='experience_finalize_write_receipt'),false);
+    for(const different of [{operation:'refute'},{entry_id:'entry-b'},{content:'reworded'}]){
+      assert.equal((await submit({...args,...different,review_id:review.review_id})).written,true);
+      assert.equal(review.roles[role].unboundWrites.size,1);
+    }
+    assert.equal((await submit({...args,review_id:review.review_id})).written,true);
+    for(const group of roles)completeRole(client,group,review.roles[group].expected_turn_id);
+    assert.equal((await review.done).all_completed,true);
+    assert.match(review.second_message,/确认保存 4 项/);
+    assert.doesNotMatch(review.second_message,/未保存|复盘失败/);
+  }
+});
+
+test('an unconfirmed resubmission stays unresolved with no replay, no success and no permission to close',async t=>{
+  const client=await makeClient(t);
+  installTerminalRoles(client,{record:false,result:{status:'outcome_unknown',outcome_unknown:true}});
+  client.runRef='current:1';
+  const review=client.startExperienceFinalize({outcome:'victory',episode_id:'episode'});
+  await tick();
+  const submit=args=>client.experienceCall('operator','operator-turn-1',args);
+  const read=await submit({operation:'search',scope:'global',query:'control'});
+  assert.equal(read.reason,'experience_review_id_required');
+  assert.match(read.instruction,/review_id.*global/);
+  assert.equal(client.events.some(e=>e.source==='experience_finalize_error'),false);
+  const args={operation:'record',scope:'global',content:'original'};
+  assert.equal((await submit(args)).written,false);
+  const receipt=await submit({...args,review_id:review.review_id});
+  assert.equal(receipt.outcome_unknown,true);
+  for(const group of roles)completeRole(client,group,review.roles[group].expected_turn_id);
+  const result=await review.done;
+  assert.equal(result.all_completed,false);
+  assert.equal(result.roles.operator.unknown_writes,1);
+  assert.equal(result.roles.operator.written,0);
+  assert.equal(client.rows.filter(row=>row.type==='experience_finalize_write_receipt').length,1);
+  assert.match(review.second_message,/1 项写入结果未确认.*操作组复盘失败.*尚无补交成功回执/);
+  assert.doesNotMatch(review.second_message,/进入下一关|安全关闭/);
+});
 
 test('exported RoleInput still starts and steers for a legacy owner with only rpc.request',async()=>{
   const calls=[];
@@ -765,4 +891,167 @@ test('session supervisor signals each terminal outcome once without changing its
   assert.notEqual(signals[2].review_id,previous.review_id);
   supervisor.setExperienceFinalizeCompleted({...previous,status:'completed',all_completed:true});
   assert.equal(supervisor.status().experience_finalize.status,'started');
+});
+
+async function activeReview(t,role='tactics',{withInput=true,delayReceipt=false,transport}={}){
+  const client=await makeClient(t);
+  installTerminalRoles(client,{record:false});
+  const turn=role+'-playing';
+  if(role==='operator'){
+    const value=client.createOperatorBinding({thread:{id:role},instructionSources:[]},{});
+    client.operatorRpc=value.facade;
+    client.operator=value.driver;
+    client.roles.operator=value.role;
+  }else client.roles[role]=new RoleInput(client,role,role);
+  const writes=[];
+  client.operator.transport=transport??connectedExperience(writes,{status:'recorded'});
+  client.runRef='current:1';
+  client.session={episodeId:'current-episode'};
+  const input=(content,id='pending-input',event='item/completed',turnId=turn,threadId=role)=>{
+    client.receive({method:event,params:{threadId,turnId,item:{type:'userMessage',id,content}}});
+  };
+  client.receive({method:'turn/started',params:{threadId:role,turn:{id:turn}}});
+  if(withInput)input([{type:'text',text:'[{"type":"information","run_ref":"current:1"}]'}],'playing-input');
+  const submitted=Promise.withResolvers(),ack=Promise.withResolvers();
+  client.rpc.request=async(method,params)=>{
+    assert.equal(method,'turn/steer');
+    assert.equal(params.expectedTurnId,turn);
+    submitted.resolve(params.input);
+    if(delayReceipt)await ack.promise;
+    return {turnId:turn};
+  };
+  const review=client.startExperienceFinalize({outcome:'victory'});
+  const payload=await submitted.promise;
+  await tick();
+  const ordinary={operation:'record',scope:'global',content:'already being written when victory arrived'};
+  const tagged={...ordinary,review_id:review.review_id,content:'separate lesson from review'};
+  const issue=args=>client.experienceCall(role,turn,args);
+  const finish=()=>{
+    for(const other of roles)completeRole(client,other,other===role?turn:review.roles[other].expected_turn_id);
+    return review.done;
+  };
+  return {client,role,turn,review,input,payload,writes,ordinary,tagged,issue,finish,ack};
+}
+
+for(const role of roles)test('steer receipt precedes review input: keep the existing '+role+' write ordinary',async t=>{
+  const h=await activeReview(t,role);
+  assert.equal(h.review.roles[role].status,'waiting_turn');
+  const old=await h.issue(h.ordinary);
+  assert.equal(old.status,'recorded',JSON.stringify(old));
+  assert.equal(h.writes.length,1);
+  assert.equal(h.writes[0].args.content,h.ordinary.content);
+  assert.equal(h.writes[0].args.provenance,undefined);
+  assert.equal(h.review.roles[role].written,0);
+  h.input(h.payload);
+  assert.equal((await h.issue(h.tagged)).status,'recorded');
+  assert.equal(h.writes.length,2);
+  assert.ok(h.writes[1].args.provenance.includes(h.review.origin));
+  assert.equal((await h.finish()).all_completed,true);
+  assert.equal(h.review.roles[role].written,1);
+  assert.ok(!h.client.events.some(e=>e.source==='experience_finalize_error'));
+  assert.equal((await h.issue(h.ordinary)).reason,'stale_experience_turn');
+});
+
+test('only this exact review input opens numbered review, including before steer ACK',async t=>{
+  const h=await activeReview(t,'tactics',{delayReceipt:true});
+  h.input(h.payload,'wrong-turn','item/completed','another-turn');
+  h.input(h.payload,'other-role','item/completed',h.turn,'interaction');
+  h.input([{type:'text',text:JSON.stringify([{type:'player_message',text:h.payload[0].text}])}]);
+  assert.equal((await h.issue(h.ordinary)).status,'recorded');
+  h.input(h.payload,'actual','item/started');
+  const missing={...h.ordinary,content:'not the ordinary note'};
+  assert.equal((await h.issue(missing)).reason,'experience_review_id_required');
+  h.ack.resolve();await tick();
+  h.input(h.payload,'actual');
+  assert.equal((await h.issue(h.tagged)).status,'recorded');
+  assert.equal(h.writes.length,2);
+  assert.equal((await h.finish()).all_completed,false);
+  assert.equal(h.review.roles.tactics.reason,'review_id_missing');
+});
+
+test('a correct review ID seals the boundary even if the message event arrives late',async t=>{
+  const h=await activeReview(t);
+  assert.equal((await h.issue(h.tagged)).status,'recorded');
+  assert.equal((await h.issue(h.ordinary)).reason,'experience_review_id_required');
+  h.input(h.payload);
+  assert.equal((await h.issue({...h.ordinary,review_id:h.review.review_id})).status,'recorded');
+  assert.equal((await h.finish()).all_completed,true);
+});
+
+test('visibility unknown on legacy input, episode replacement and wrong review IDs never bypass binding',async t=>{
+  const legacy=await activeReview(t,'interaction',{withInput:false});
+  assert.equal((await legacy.issue(legacy.ordinary)).reason,'experience_review_id_required');
+  assert.equal((await legacy.finish()).all_completed,false);
+  const h=await activeReview(t);
+  assert.equal((await h.issue({...h.tagged,review_id:'wrong'})).reason,'stale_experience_review');
+  h.client.session.episodeId='replacement';
+  const replacement=[];
+  h.client.operator.transport=connectedExperience(replacement,{status:'recorded'});
+  assert.equal((await h.issue(h.ordinary)).reason,'experience_review_id_required');
+  assert.equal(h.writes.length+replacement.length,0);
+  h.client.cancelExperienceFinalize('stop');
+});
+
+test('nonempty prior turn cannot finish a review before review input or a valid numbered call',async t=>{
+  const h=await activeReview(t);
+  assert.equal((await h.issue(h.ordinary)).status,'recorded');
+  assert.equal((await h.finish()).all_completed,false);
+  assert.equal(h.review.roles.tactics.written,0);
+});
+
+test('a pending ordinary save delays completion and stays ordinary after input arrives',async t=>{
+  const saved=Promise.withResolvers(),calls=[];
+  const h=await activeReview(t,'tactics',{transport:{request(req){
+    calls.push(req);return saved.promise;
+  }}});
+  const pending=h.issue(h.ordinary);
+  await tick();
+  assert.equal(calls.length,1);
+  h.input(h.payload);
+  const result=h.finish();
+  await tick();
+  assert.equal(h.review.status,'running');
+  saved.resolve({result:{status:'recorded',written:true,entry_id:'normal'}});
+  assert.equal((await pending).status,'recorded');
+  assert.equal((await result).all_completed,true);
+  assert.equal(h.review.roles.tactics.written,0);
+});
+
+test('a queued ordinary save cannot outlive Stop while review input is still pending',async t=>{
+  const hold=Promise.withResolvers(),calls=[];
+  const transport=new SerializedTransport({request(req){calls.push(req.op);return hold.promise;}});
+  const h=await activeReview(t,'tactics',{transport});
+  const first=transport.request({op:'reference_read'});
+  const pending=h.issue(h.ordinary);
+  await tick();
+  h.client.stopped=true;h.client.cancelExperienceFinalize('stop');
+  hold.resolve({result:{status:'ok'}});await first;
+  h.input(h.payload);
+  assert.equal((await pending).status,'rejected');
+  assert.deepEqual(calls,['reference_read']);
+  assert.equal((await h.review.done).status,'stopped');
+});
+
+test('the pending input exception expires when the live worker changes, even with a reused run label',async t=>{
+  const h=await activeReview(t);
+  const replacement=[];
+  h.client.operator.transport=connectedExperience(replacement,{status:'recorded'});
+  assert.equal((await h.issue(h.ordinary)).reason,'experience_review_id_required');
+  assert.equal(replacement.length+h.writes.length,0);
+  h.input(h.payload);
+  assert.equal((await h.finish()).all_completed,false);
+});
+
+test('a lost ordinary receipt cannot be replayed or authorize closing when review completes',async t=>{
+  let attempts=0;
+  const h=await activeReview(t,'operator',{transport:{async request(){
+    attempts++;throw new Error('unconfirmed worker result');
+  }}});
+  const answer=await h.issue(h.ordinary);
+  assert.equal(answer.outcome_unknown,true);
+  h.input(h.payload);
+  assert.equal((await h.finish()).all_completed,false);
+  assert.equal(h.review.roles.operator.unknown,1);
+  assert.equal(attempts,1);
+  assert.doesNotMatch(h.review.second_message,/安全关闭|进入下一关/);
 });

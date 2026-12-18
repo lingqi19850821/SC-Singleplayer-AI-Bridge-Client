@@ -129,7 +129,8 @@ export function deltaRecord(record,previous,roster=null){
     const field=source==='learned_capabilities'?'units':'unit_capabilities';
     // Threat counts and visible effects are specific to this interval, even
     // when their values happen to be identical to the previous digest.
-    delta=changedFields(previous,result,['run_ref','action_seq','threat_summary','visible_unit_effects']);
+    delta=changedFields(previous,result,['run_ref','action_seq','threat_summary','visible_unit_effects',
+      'viewport_interceptors','recent_interceptors']);
     if(owns(delta,field)){
       const diff=capabilitiesDelta(previous[field],result[field]);
       if(diff){delete delta[field];delta.capability_changes=diff;}
