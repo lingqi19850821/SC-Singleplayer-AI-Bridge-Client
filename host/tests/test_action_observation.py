@@ -118,6 +118,39 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(len(self.samples),1)
         self.assertTrue(self.messages[-2]['feedback']['units']['fresh'])
 
+    def test_screen_orders_follow_view_changes_with_the_original_selection(self):
+        for view, args in (('camera', {'x': 320, 'y': 160}),
+                           ('focus_selected', {'ticket': '$prev_selection'}),
+                           ('recall_view', {'slot': 2})):
+            for order in ('attack_move', 'patrol'):
+                with self.subTest(view=view, order=order):
+                    start = len(self.steps)
+                    self.s.request({'op': 'action_chain', 'id': f'{view}-{order}', 'args': {'steps': [
+                        {'op': 'select_at', 'args': {'x': 32, 'y': 32}},
+                        {'op': view, 'args': args},
+                        {'op': order, 'args': {'ticket': '$prev_selection', 'x': 352, 'y': 192}},
+                    ]}})
+                    result = self.messages[-2]['result']
+                    self.assertEqual(result['status'], 'completed', result)
+                    steps = self.steps[start:]
+                    self.assertEqual([step['op'] for _, step in steps], ['select_at', view, order])
+                    self.assertGreaterEqual(round(steps[2][0] - steps[1][0], 6), .334)
+                    self.assertEqual(steps[-1][1]['args'], {
+                        'ticket': result['steps'][0]['result']['selection'], 'x': 352, 'y': 192})
+
+    def test_failed_view_change_stops_before_attack(self):
+        self.s.runtime.handle = Mock(return_value={'status': 'rejected', 'reason': 'empty_slot'})
+        self.s.request({'op': 'action_chain', 'id': 'empty-view', 'args': {'steps': [
+            {'op': 'recall_view', 'args': {'slot': 2}},
+            {'op': 'attack_move', 'args': {'ticket': self.s.current_session | dict(generation=5, count=1),
+                                           'x': 352, 'y': 192}},
+        ]}})
+        self.s.runtime.handle.assert_called_once()
+        self.assertEqual(self.s.runtime.handle.call_args.args[0]['op'], 'recall_view')
+        result = self.messages[-2]['result']
+        self.assertEqual((result['reason'], result['completed_steps']), ('empty_slot', 0))
+        self.assertFalse(result['automatic_retry'])
+
     def test_pending_control_stays_queued_and_stops_chain_before_next_read(self):
         handle = self.s.runtime.handle
         def inject(request):

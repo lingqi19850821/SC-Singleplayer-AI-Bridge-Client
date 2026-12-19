@@ -16,6 +16,7 @@ import {ROLES,NEIGHBORS,GAME_ACTIONS,roleTools,rolePrompt,ISOLATED_CONFIG,toolRe
 import {TacticsMacroDigest,TACTICS_IMMEDIATE_SOURCES,TACTICS_RECOVERY_SOURCES,TACTICS_DROPPED_SOURCES,
   TACTICS_IMMEDIATE_DROPPED_EVENT_KINDS,tacticsAttackLocation} from './tactics_macro_digest.mjs';
 import {EventStore} from './event_store.mjs';
+import {TacticsWait} from './tactics_wait.mjs';
 import {withContextWindows,contextStatus} from './context_window.mjs';
 import {ChatGPTLoginSession} from './login_session.mjs';
 import {startCodexLoopbackProxy} from './codex_loopback_proxy.mjs';
@@ -338,11 +339,13 @@ export class RoleInput {
     this.compactModelInput=compactModelInput;
     this.tail=Promise.resolve();this.information=new PlayerInformationState();this.phase='active';this.seen=new Set();
     this.acceptedAttackRun=null;this.acceptedAttackSequence=0;
+    if(role==='tactics')this.tacticsWait=new TacticsWait(this);
     this.retired=false;}
   retire(){
     // Retirement is synchronous and final. Releasing compaction lets any
     // queued delivery wake up and observe the retired gate before it can issue
     // another turn on this thread.
+    this.tacticsWait?.reset('role_retired');
     this.retired=true;this.phase='stopped';this.releaseCompaction();
   }
   releaseCompaction(){
@@ -362,7 +365,9 @@ export class RoleInput {
     const scope=feedbackScope(this.owner);
     const id=randomUUID(),original=clone(messages),copy=normalizeAttackLocationMessages(original,
       {tacticsImmediate:this.role==='tactics'});
-    const task=this.tail.then(async()=>{
+    const wait=this.tacticsWait;
+    if(wait)wait.pending++;
+    const delivery=this.tail.then(async()=>{
       if(guard&&!guard())return {status:'superseded'};
       if(activeOnly&&!this.activeTurn)return {status:'no_active_turn'};
       if(this.retired)throw new Error('role input retired');
@@ -423,6 +428,7 @@ export class RoleInput {
           reason:'tactics_digest_deferred'});
         if(!inputMessages.length)return {status:'tactics_digest_deferred'};
       }
+      const token=wait?.stamp(inputMessages);
       const prepared=this.information.prepare(encodeInformationInput(inputMessages),{rebase});
       const modelText=this.compactModelInput?compactInformationForModel(prepared.text,rebase?null:this.information):prepared.text;
       const input=[{type:'text',text:modelText}];let receipt;
@@ -450,12 +456,24 @@ export class RoleInput {
       prepared.commit();
       // Receipt and generation checks precede draining any staged changes.
       digest?.commit();
+      if(this.role==='tactics')for(const message of inputMessages){
+        const digestState=this.owner.tacticsDigest;
+        if(message.type!=='role_recovery'||!digestState||message.run_ref!==digestState.runRef)continue;
+        const snapshot=message.records?.find(r=>r.source==='tactics_macro_digest')?.result;
+        // A deferred recovery leaves the next accepted digest owing a full table.
+        // Compare subsequent updates to exactly what this role actually received.
+        if(Array.isArray(snapshot?.building_memory))digestState.buildings.accept(snapshot);
+        else digestState.buildings.needsSnapshot=true;
+      }
       if(hasAttack){this.acceptedAttackRun=run;this.acceptedAttackSequence=attackSequence;}
       const turn_id=receipt.turnId??receipt.turn?.id;
       this.feedbackInput={...scope,turn_id,role_input_id:id};
-      await this.owner.record('input_accepted',{role:this.role,input_id:id,turn_id});
+      wait?.accepted(token,turn_id,inputMessages);
+      await this.owner.record('input_accepted',{role:this.role,input_id:id,turn_id,
+        ...(token?{tactics_input:token.id}:{})});
       return receipt;
     });
+    const task=wait?delivery.finally(()=>{wait.pending--;}):delivery;
     this.tail=task.catch(error=>{
       if(activeOnly||guard&&!guard())return;
       // A retired role must not escalate its own shutdown into a client fault.
@@ -483,6 +501,7 @@ export class RoleInput {
     if(this.owner.stopped||this.retired||this.failed||this.phase==='unavailable'||
       !text(itemId)||this.seen.has(itemId)||this.compaction?.itemId===itemId)return false;
     if(this.compaction){this.owner.roleUnavailable(this.role,new Error('overlapping context compactions'));return false;}
+    this.tacticsWait?.cancel('compaction');
     this.recovery=null;
     let release;const promise=new Promise(done=>{release=done;});
     const compaction={itemId,turnId,generation:randomUUID(),episodeId:this.owner.session?.episodeId,
@@ -811,7 +830,12 @@ export class ThreeRoleClient extends EventEmitter {
         if(!text(briefingText))return;
         this.episodeBriefing={...this.episodeBriefing,briefing_text:briefingText};
       },
-      record:async(type,data)=>{const result=await this.record(type,data);
+      record:async(type,data)=>{
+        if(type==='session_boundary'){
+          const wait=this.roles.tactics?.tacticsWait;
+          if(wait?.active&&!wait.current(wait.active.token))wait.cancel('session_changed');
+        }
+        const result=await this.record(type,data);
         if(type==='session_boundary'){
           this.setBindingRetryAvailability(true);
           // Every committed supervisor boundary is the authoritative live phase
@@ -1042,6 +1066,7 @@ export class ThreeRoleClient extends EventEmitter {
     const token=this.session.operationToken(),episodeId=this.session.episodeId;
     const current=()=>!this.stopped&&!this.session.stopped&&this.session.current(token)&&(!guard||guard());
     if(!current())throw new Error('episode_retirement_superseded');
+    this.roles.tactics?.tacticsWait?.reset('episode_retired');
     const keepMissionContext=reason==='load_save'||reason==='restart_mission';
     if(reason!=='load_save')this.retiredEpisodeNotes=null;
     const retired=this.retiredGameEpisode;
@@ -2731,8 +2756,12 @@ export class ThreeRoleClient extends EventEmitter {
     if(flush&&this.tacticsDigest.runRef===runRef&&this.tacticsDigest.hasWorldBaseline)this.tacticsDigestFlush=scope;
     let due=false;
     try{
-      due=!this.tacticsDigestRetry?.current()&&!this.tacticsDigestDelivery?.current()&&
-        (this.tacticsDigestFlush?.current()||Boolean(this.tacticsDigest.takeDigest({preview:true})));
+      if(!this.tacticsDigestRetry?.current()&&!this.tacticsDigestDelivery?.current()){
+        const wait=state.tacticsWait;
+        due=this.tacticsDigestFlush?.current()||
+          (wait?.active&&!messages.length?wait.digestDue(this.tacticsDigest):
+            Boolean(this.tacticsDigest.takeDigest({preview:true})));
+      }
     }catch(error){this.publish('diagnostic',{type:'tactics_digest_failed',error:safeErrorMetadata(error)});}
     if(!due){
       if(messages.length)state.deliver(messages,{guard}).catch(()=>{});
@@ -2777,7 +2806,9 @@ export class ThreeRoleClient extends EventEmitter {
     try{this.captureMissionObjectives(messages);}
     catch(error){this.publish('diagnostic',{type:'mission_objective_capture_failed',error:safeErrorMetadata(error)});}
     for(const message of original){const run=message.current_run_ref??message.run_ref;
-      if(run&&run!==this.runRef){if(this.runRef){this.observed.clear();this.plans.clear();this.knownFullyKnown.clear();}
+      if(run&&run!==this.runRef){
+        this.roles.tactics?.tacticsWait?.reset('run_changed');
+        if(this.runRef){this.observed.clear();this.plans.clear();this.knownFullyKnown.clear();}
         this.durableCatalog=null;this.durableCatalogByToken=new Map();this.learningSeenTokens=new Set();
         this.learningLegacyRows=new Map();this.learningTypeNames=new Map();this.runRef=run;
         this.noteRunStarted(run);
@@ -2831,6 +2862,7 @@ export class ThreeRoleClient extends EventEmitter {
       event=>isAttackLocationAlert(event)?tacticsAttackLocation(event):event);
     try{
       this.tacticsDigest.consume(messages,{runRef:this.runRef??null});
+      this.roles.tactics?.tacticsWait?.observe(messages);
     }catch(error){this.publish('diagnostic',{type:'tactics_digest_failed',error:safeErrorMetadata(error)});}
     this.queueTacticsDigest(tactics,guard);
     const interaction=filterEventKinds(filterMessages('interaction',INTERACTION_ALLOWED_SOURCES).messages,
@@ -4064,6 +4096,7 @@ export class ThreeRoleClient extends EventEmitter {
     if(threadId)this.loopbackProxy?.finishTurn?.(threadId,null,'failed');
     const state=this.roles[role];
     if(this.stopped||state?.phase==='unavailable')return;
+    this.roles.tactics?.tacticsWait?.cancel(role+'_unavailable');
     if(state)state.phase='unavailable';
     for(const review of this.experienceFinalizes.values()){
       if(review.roles[role]?.thread_id===threadId)
@@ -4149,8 +4182,13 @@ export class ThreeRoleClient extends EventEmitter {
         !this.operator.seenCompactions.has(p.item.id));
     if(role==='operator')this.operatorRpc?.emit('message',message);
     else{
-      if(message.method==='turn/started')state.activeTurn=p.turn.id;
-      if(message.method==='turn/completed'){state.lastCompleted=p.turn.id;if(state.activeTurn===p.turn.id)state.activeTurn=null;
+      if(message.method==='turn/started'){
+        if(state.activeTurn!==p.turn.id)state.tacticsWait?.cancel('turn_changed');
+        state.activeTurn=p.turn.id;
+      }
+      if(message.method==='turn/completed'){
+        if(state.activeTurn===p.turn.id)state.tacticsWait?.cancel('turn_ended');
+        state.lastCompleted=p.turn.id;if(state.activeTurn===p.turn.id)state.activeTurn=null;
         if(role==='interaction'){
           const errors=this.cancelComputerUseApprovals(p.turn.id);
           if(errors.length)this.fatal(errors[0]);
@@ -4294,7 +4332,11 @@ export class ThreeRoleClient extends EventEmitter {
     const task=(async()=>{
       if(!args||typeof args!=='object'||Array.isArray(args))return toolResult(rejected('invalid_arguments'));
       let result;
-      if(p.tool==='scapi_send')result=await this.route(role,args);
+      if(p.tool==='scapi_wait_for_update'){
+        const wait=this.roles.tactics?.tacticsWait;
+        result=wait&&wait.role.threadId===p.threadId?
+          await wait.begin(args,p.turnId,p.callId??message.id):rejected('tactics_wait_unavailable');
+      }else if(p.tool==='scapi_send')result=await this.route(role,args);
       else if(p.tool==='scapi_session_ready')result=this.session?await this.session.ready(role,args):rejected('session_supervisor_unavailable');
       else if(p.tool==='scapi_player_intent')result=this.session?await this.session.interpretPlayerIntent(role,args):rejected('session_supervisor_unavailable');
       else if(p.tool==='scapi_player_command')result=this.session?await this.session.executePlayerCommand(role,args):rejected('session_supervisor_unavailable');
@@ -4456,6 +4498,7 @@ export class ThreeRoleClient extends EventEmitter {
       }))?'abnormal':'normal';
     // Close the action gate synchronously, before persistence or model RPC waits.
     this.stopped=true;this.retiredEpisodeNotes=null;
+    this.roles.tactics?.tacticsWait?.reset('stop');
     // Best effort only. Close admission synchronously, never await the writer.
     try{this.apiFeedbackWriter?.postMessage(null);}catch{}
     this.episodeAutoSaveStopping=true;this.stopEpoch=(this.stopEpoch??0)+1;this.clearRouteTimers(reason);

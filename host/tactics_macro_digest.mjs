@@ -5,6 +5,7 @@
 // Operator's private RPC/delivery state, and never exposes individual units,
 // terrain cells or raw observation records to the Tactics model.
 import {PlayerInformationState, applyInformationPatch, isAttackLocationAlert,normalizeAttackLocationMessages} from './player_information_state.mjs';
+import {TacticsBuildings} from './tactics_buildings.mjs';
 import {TacticsVisibleEffects} from './tactics_visible_effects.mjs';
 
 export const TACTICS_IMMEDIATE_SOURCES=Object.freeze([
@@ -268,7 +269,8 @@ export class TacticsMacroDigest {
     this.visibleEffects=new TacticsVisibleEffects(applyInformationPatch);
     this.worldBounds=null;
     this.playerColors=null;
-    this.rememberedBuildings=new Map();
+    this.buildings=new TacticsBuildings(sectorFor);
+    this.liveMapSources=new Set();
     this.discreteRecords=new Map();
     this.majorEventPending=false;
     this.majorEventRevision=0;
@@ -351,28 +353,10 @@ export class TacticsMacroDigest {
         envelope.run_ref=this.runRef;
       const prepared=this.information.prepare(JSON.stringify([envelope]));
       prepared.commit();
+      return true;
     }catch{
       // A patch without a lawful baseline cannot be reconstructed. Dropping it
       // is safer than guessing at the missing world state.
-    }
-  }
-
-  _upsertBuildings(record){
-    const buildings=record.result?.buildings;
-    if(!Array.isArray(buildings))return;
-    if(record.update==='replace')this.rememberedBuildings.clear();
-    if(!buildings.length)return; // empty upsert clears nothing
-    for(const row of buildings){
-      if(!isObject(row)||typeof row.record_token!=='string'||!row.record_token)continue;
-      const previous=this.rememberedBuildings.get(row.record_token);
-      const merged={...(previous??{}),...clone(row)};
-      if(!previous||!Object.hasOwn(row,'currently_observed')||typeof row.currently_observed!=='boolean'){
-        merged.currently_observed=typeof row.currently_observed==='boolean'?row.currently_observed:
-          (typeof previous?.currently_observed==='boolean'?previous.currently_observed:null);
-      }
-      if(!Object.hasOwn(row,'last_seen_tick_ms')&&previous&&isSafeInteger(previous.last_seen_tick_ms))
-        merged.last_seen_tick_ms=previous.last_seen_tick_ms;
-      this.rememberedBuildings.set(row.record_token,merged);
     }
   }
 
@@ -425,10 +409,20 @@ export class TacticsMacroDigest {
         }
       }
       if(!Array.isArray(message.records))continue;
+      const live=message.historical!==true&&(!message.run_ref||message.run_ref===this.runRef);
       for(const record of message.records){
         if(!isObject(record)||typeof record.source!=='string')continue;
+        const fresh=live&&!message.replayed&&record.restored_from_cache!==true&&message.type!=='context_recovery';
+        const mapSource=record.source==='own_units'||record.source==='resource_sites';
+        // A same-run outbox replay may bootstrap a cold patch baseline. Once
+        // live, replacing it with a cached roster would let an unrelated
+        // patch revive old counts or erase already observed sites.
+        if(mapSource&&!fresh&&(this.liveMapSources.has(record.source)||
+          message.run_ref&&message.run_ref!==this.runRef))continue;
         const beforeView=this.information.view;
-        this._applyRecord(message,record);
+        const applied=this._applyRecord(message,record);
+        if(mapSource&&!applied)continue;
+        if(mapSource&&fresh)this.liveMapSources.add(record.source);
         const priorFighters=this.visibleEffects.fighters;
         if(this.visibleEffects.observe(message,record,beforeView,this.information.view))majorEvent=true;
         const fighters=this.visibleEffects.fighters;
@@ -456,7 +450,19 @@ export class TacticsMacroDigest {
           record.result?.status==='observed'&&Array.isArray(record.result.units))
           this.learnedCapabilities=clone(record.result.units);
         this._captureDiscrete(record);
-        if(record.source==='remembered_buildings')this._upsertBuildings(record);
+        if(live&&record.restored_from_cache!==true&&message.type!=='context_recovery'){
+          if(record.source==='minimap_geometry'||record.source==='observe_view'){
+            this.buildings.geometry(this.worldBounds??mapBounds(this.information.view?.terrain?.world_pixels)??
+              this.buildings.bounds,this.playerColors?.own_player_slot);
+          }
+          if(record.source==='remembered_buildings')this.buildings.history(record,message.replayed===true);
+          if(fresh&&(mapSource||record.source==='observe_view')){
+            const unavailable=(record.update??'replace')==='replace'&&record.result?.status!=='observed';
+            const state=unavailable?null:this.information.states.get(record.source);
+            if(record.source==='resource_sites')this.buildings.observeSites(state);
+            else this.buildings.observe(record.source,state);
+          }
+        }
         if(record.source==='knowledge_updates')this._bufferKnowledge(record);
         if(record.source==='events'){
           const events=Array.isArray(record.result?.events)?record.result.events:
@@ -490,10 +496,16 @@ export class TacticsMacroDigest {
   }
 
   get hasWorldBaseline(){
-    return [...OBSERVED_SOURCES].some(source=>this.information.states.get(source)?.status==='observed');
+    return this.buildings.rows.size>0||this.buildings.sites.rows.size>0||this.buildings.pending||
+      [...OBSERVED_SOURCES].some(source=>this.information.states.get(source)?.status==='observed');
   }
 
+  // The full table is only materialized for recovery and explicit snapshots.
   get payload(){
+    return {...this._world(),...this.buildings.memory()};
+  }
+
+  _world(){
     const view=this.information.states.get('observe_view');
     const bounds=this.worldBounds??mapBounds(view?.terrain?.world_pixels);
     const viewObserved=view?.status==='observed';
@@ -557,8 +569,8 @@ export class TacticsMacroDigest {
         stationaryNames.map(name=>[name,stationary60s[name]]))}:{}),
       ...(sortedUnlearnedNames.length?{unlearned_names:sortedUnlearnedNames}:{}),
     };
-    // Keep exact worker rows, pixels and identities in the Operator lane.
-    // Publish one count pair per actual receiving base on the existing cadence.
+    // Older rosters supplied untimed pairs plus a global unassigned count.
+    // Observed counts in newer rosters travel with stable building IDs instead.
     const counts=value=>isSafeInteger(value?.mineral)&&value.mineral>=0&&
       isSafeInteger(value?.gas)&&value.gas>=0?{mineral:value.mineral,gas:value.gas}:null;
     const unassigned=counts(ownState?.unassigned_gatherers);
@@ -584,20 +596,6 @@ export class TacticsMacroDigest {
     }else{
       enemyObserved={currently_observed:false,observed_tick_ms:null,total:null,groups:[]};
     }
-
-    const fogBuildings=[...this.rememberedBuildings.values()].map(row=>{
-      const position=unitPosition({position:row.last_seen_position});
-      return {
-        record_token:row.record_token,
-        name:typeof row.name==='string'?row.name:null,
-        // Preserve the last sighting during a blind gap without claiming it is live.
-        currently_observed:row.currently_observed===false?false:
-          row.currently_observed===true&&viewObserved?true:null,
-        last_seen_tick_ms:isSafeInteger(row.last_seen_tick_ms)?row.last_seen_tick_ms:null,
-        last_seen_position:position,
-        sector:sectorFor(position,bounds),
-      };
-    }).sort((a,b)=>a.record_token.localeCompare(b.record_token));
 
     const siteState=this.information.states.get('resource_sites');
     let resourceClusters;
@@ -639,7 +637,7 @@ export class TacticsMacroDigest {
     // action_seq is live host delivery metadata, not world state. The getter
     // keeps it unknown until a digest/recovery delivery supplies the host value.
     const result={run_ref:this.runRef,action_seq:null,map,resources,own_summary:ownSummary,own_groups:ownGroups,
-      enemy_observed:enemyObserved,enemy_fog_buildings:fogBuildings,resource_clusters:resourceClusters};
+      enemy_observed:enemyObserved,resource_clusters:resourceClusters};
     if(this.playerColors)result.player_colors=clone(this.playerColors);
     if(this.visibleLosses)result.visible_losses_this_run=clone(this.visibleLosses);
     this.visibleEffects.project(result);
@@ -664,18 +662,19 @@ export class TacticsMacroDigest {
 
   takeDigest({now=this.now(),force=false,includeUnchanged=false,preview=false,stage=false,actionSeq=undefined}={}){
     if(!this.hasWorldBaseline)return null;
-    const result=this.payload;
+    const result=this._world();
     // The cadence key deliberately excludes action_seq: a host action counter
     // advancing without any world-state change must not emit a duplicate digest.
     // Pending threat counts are part of the key so a threat-only delta is not
     // dropped when the surrounding unit/terrain snapshot stayed unchanged.
     const {action_seq:_previousActionSeq,...worldState}=result;
     const key=JSON.stringify(worldState);
-    const changed=key!==this.lastDigestKey;
+    const changed=this.buildings.pending||key!==this.lastDigestKey;
     const pendingThreat=this.pendingThreatTotal>0;
     const knowledgePending=this.pendingKnowledgeUpdates.size>0;
     const emit=reason=>{
-      const emitted={...worldState,action_seq:hostActionSeq(actionSeq)};
+      const stagedBuildings=this.buildings.stage();
+      const emitted={...worldState,...stagedBuildings,action_seq:hostActionSeq(actionSeq)};
       const knowledgeKeys=[...this.pendingKnowledgeUpdates.keys()];
       const knowledgeUpdates=knowledgeKeys.map(key=>this.pendingKnowledgeUpdates.get(key));
       if(preview)return {result:emitted,reason,knowledgeUpdates};
@@ -691,6 +690,7 @@ export class TacticsMacroDigest {
       const commit=()=>{
         if(committed||generation!==this.information)return;
         committed=true;
+        this.buildings.accept(stagedBuildings);
         for(const [index,key] of knowledgeKeys.entries()){
           if(this.pendingKnowledgeUpdates.get(key)===knowledgeUpdates[index])this.pendingKnowledgeUpdates.delete(key);
         }

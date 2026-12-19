@@ -2614,6 +2614,13 @@ class MainWindow(QMainWindow):
             if kind == "diagnostic":
                 self.diagnostic(pretty(event))
             return
+        if kind == "model_overloaded":
+            if (isinstance(role, str) and role in ROLES
+                    and not (self.session_terminal or self._stop_pending or self._closing)):
+                self.chat.appendPlainText(translate(
+                    "【系统提示】{role}的模型服务已满载，正在等待重试。"
+                ).format(role=translate(ALERT_ROLES[role])))
+            return
         if kind == "provider_retry_status":
             self._provider_retry_event(event)
             return

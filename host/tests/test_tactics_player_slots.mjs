@@ -107,9 +107,9 @@ test('current digest and recovery keep names and display rules only in the share
     last_seen_position:{x:410,y:420},...playerColors,
   }]}});
   view(digest,{status:'unavailable'});
-  assert.deepEqual(digest.payload.enemy_fog_buildings,[{
-    record_token:'remembered',name:'Hatchery',currently_observed:null,last_seen_tick_ms:12,
-    last_seen_position:{x:410,y:420},sector:'C',
+  assert.deepEqual(digest.payload.building_memory,[{
+    id:'B1',relation:'enemy',name:'Hatchery',currently_observed:null,last_seen_tick_ms:12,
+    position:{x:410,y:420},sector:'C',
   }]);
 });
 

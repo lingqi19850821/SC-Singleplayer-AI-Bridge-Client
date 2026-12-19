@@ -189,6 +189,29 @@ class PublicDesktopTests(unittest.TestCase):
         self.assertFalse(window.create_button.isEnabled())
         self.assertTrue(box.isChecked())
 
+    def test_model_overload_is_localized_and_separate_from_http_retries(self):
+        window = self.window
+        send = self.backend.event.emit
+        for language, role, expected in (
+            ("en", "operator", "[System] Operator is waiting to retry because the model is at capacity."),
+            ("zh-Hans", "tactics", "【系统提示】战术组的模型服务已满载，正在等待重试。"),
+            ("zh-Hant", "interaction", "【系統提示】交流組的模型服務已滿載，正在等待重試。"),
+        ):
+            window.preferences = replace(window.preferences, language=language)
+            window.apply_preferences()
+            send({"event": "model_overloaded", "role": role, "text": "private detail"})
+            self.assertTrue(window.chat.toPlainText().endswith(expected), window.chat.toPlainText())
+        for role in (None, "unknown", []):
+            send({"event": "model_overloaded", "role": role})
+        for flag in ("_stop_pending", "session_terminal", "_closing", "transport_failed"):
+            with patch.object(window, flag, True):
+                send({"event": "model_overloaded", "role": "operator"})
+        self.assertEqual(len(window.chat.toPlainText().splitlines()), 3)
+        self.assertEqual(window.provider_retry_label.text(), "")
+        self.assertFalse(window.provider_retry_timer.isActive())
+        self.assertEqual(window.diagnostics.toPlainText(), "")
+        self.assertEqual(self.backend.requests, [])
+
     def test_provider_retry_remote_concurrency_clock_language_and_cleanup(self):
         window = self.window
         self.backend.running = True

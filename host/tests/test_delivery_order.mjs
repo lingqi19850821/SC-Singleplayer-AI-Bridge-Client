@@ -72,6 +72,54 @@ function readReferences(rpc,count){
   }
 }
 
+test('Operator cannot mute threat wake or wait or finish without a reason, even across calls',async t=>{
+  const {driver,rpc,wire,diagnostics,action,reply}=setup(t);
+  const wait={op:'wait_until',args:{timeout_ms:13000}};
+  const blocked=[
+    [{...wait,args:{...wait.args,wake_on_threat:false}},'threat_wake_required'],
+    [{...wait,purpose:'Expected attack',args:{...wait.args,wake_on_threat:false,
+      event_kinds:['own_under_attack']}},'threat_wake_required'],
+    [wait,'wait_purpose_required'],
+    [{...wait,purpose:'\\r\\n\\n'},'wait_purpose_required'],
+    [{...wait,purpose:'—'},'wait_purpose_required'],
+    [{...wait,purpose:'\\u2063\\x0a'},'wait_purpose_required'],
+    [{...wait,purpose:' \u2063\n\u200b'},'wait_purpose_required'],
+    [{op:'finish',args:{}},'finish_purpose_required'],
+    [{op:'finish',purpose:'\u2063',args:{}},'finish_purpose_required'],
+  ];
+  for(const [args,reason] of blocked){
+    const id='denied-'+diagnostics.length;
+    driver.receive({id,method:'item/tool/call',params:{
+      threadId:'operator',turnId:'acting',tool:'scapi_action',arguments:args}});
+    await next();
+    assert.equal(wire.length,0);
+    await driver.actionTail;
+    assert.equal(rpc.last.id,id);
+    assert.deepEqual(JSON.parse(rpc.last.result.contentItems[0].text).result,
+      {status:'rejected',reason,command_sent:false,automatic_retry:false});
+    assert.ok(diagnostics.some(d=>d.kind==='action_resolution'&&d.callId===id&&d.reason===reason));
+  }
+  for(const args of [{...wait,purpose:'等待生产完成',args:{timeout_ms:30000,wake_on_threat:true}},
+    {...wait,purpose:'Wait for the transport to land'}, {op:'camera',args:{x:10,y:14}}]){
+    const id=await action(args);
+    assert.deepEqual(wire.find(row=>row.id===id),{...args,id});
+    const log=diagnostics.findLast(d=>d.kind==='public_tool_call');
+    assert.deepEqual(log.arguments,args);
+    reply(id);
+    await driver.actionTail;
+  }
+});
+
+test('an explicit Operator finish reason reaches the worker unchanged',async t=>{
+  const {driver,wire,action,give}=setup(t);
+  const request={op:'finish',args:{},purpose:'End the completed session'};
+  const id=await action(request);
+  assert.deepEqual(wire.find(row=>row.id===id),{...request,id});
+  give({type:'response',id,result:{status:'finished',actions_disarmed:true}});
+  give({type:'delivery_complete',id});
+  await driver.actionTail;
+});
+
 test('combat stays in the same turn across calls 28 and 29 with an empty reply and pending input',async t=>{
   const gate=Promise.withResolvers();
   const {rpc,driver,base,wire,submitted,action,give,reply}=setup(t,{gate});
@@ -94,7 +142,8 @@ test('combat stays in the same turn across calls 28 and 29 with an empty reply a
   const replies=[rpc.last];
   // An empty message does not imply turn/completed. Keep the steer in flight.
   notify(rpc,'item/completed',{turnId:'acting',item:{type:'agentMessage',id:'empty',text:''}});
-  const nextId=await action({op:'wait_until',args:{timeout_ms:250,event_kinds:['own_under_attack']}});
+  const nextId=await action({op:'wait_until',purpose:'Watch for an incoming attack',
+    args:{timeout_ms:250,event_kinds:['own_under_attack']}});
   give({type:'response',id:nextId,result:{status:'woken',triggered_by:'event_kind',
     command_sent:false,automatic_retry:false},feedback:{revision:3}});
   give({type:'delivery_complete',id:nextId});

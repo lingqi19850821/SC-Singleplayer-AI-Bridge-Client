@@ -2,6 +2,8 @@
 
 [English](#english) · [简体中文](#simplified-chinese) · [繁體中文](#traditional-chinese)
 
+**0.1.0-beta.6** · [Known issues](#known-issues) · [已知问题](#known-issues-zh-hans) · [已知問題](#known-issues-zh-hant)
+
 > **Beta** · Host and Desktop are released together. The code changes frequently, and features may change between versions.
 >
 > **Beta 版** · Host 和 Desktop 同步发布。代码会频繁更新，功能也可能随版本变化。
@@ -82,9 +84,20 @@ To pause, ask Interaction to open the game menu. Wait for the menu to appear and
 
 <a id="history-on-the-game-computer"></a>
 
+<a id="known-issues"></a>
+
+### Known issues · 0.1.0-beta.6
+
+**After a mid-mission cutscene, the game may stay paused.** Host can open the game menu while returning control to the agents and then wait for that same menu to close. If the cutscene has ended, no victory or defeat screen is visible and you want to continue, tell Interaction **“Continue the current mission.”** This restored play in one campaign test. Wait for the handoff confirmation. A pause alone does not mean the mission is over.
+
+- **Operator can miss the chance to react.** A threat wakes the current wait, but Operator can start another wait in the same loop before reconsidering its orders. Orders already in progress can also delay a response. In one fight, a retreat request came about 8.5 seconds after the first alert. The first group could no longer be selected, so the rest of the command sequence did not run.
+- **A completed command can move the wrong units.** When units overlap, selecting by position and immediately issuing an order can send the wrong group. In one case, workers went through a Nydus Canal instead of combat units.
+- **Interaction may give an unrelated reply.** This happened once after a request to resume. The cause and frequency are unknown. Check the handoff message to see whether control has returned.
+- **Tactics can retry a wait when reports arrive quickly.** Host rejects a wait based on an older report so that a new alert or message is handled first. Repeated attempts take extra model calls. They do not suspend Operator.
+
 ### Limits, cost and data
 
-- **Compatibility.** Mod support is unverified. Build the native bridge and loaders from the same `v67` API revision you use with Host. Older `v66` builds can lack newer observations.
+- **Compatibility.** Mod support is unverified. Build the native bridge and loaders from the same `v68` API revision you use with Host. Older `v67` builds can lack newer observations.
 - Three concurrent sessions share account limits. Long games can trigger context compaction or rate-limit waits. Host can pause play to protect the Operator during compaction. There is no reliable fixed cost per mission.
 - The game PC sends role inputs, including relevant text and screen content, to the model service. Local history can contain chats, logs and screen captures. By default, the public version of Host starts cleanup at **1,024 MiB** of eligible history. Review **Settings… → History…** on Desktop. Saves, recovery data, knowledge and experience are protected from that cleanup.
 - [Local experience search](packaging/RAG_MODELS.md) uses a CPU model on Host. If it is unavailable, keyword search remains available. Voice input is optional. [Whisper Desktop](https://github.com/AtomicError/whisper-desktop/releases/tag/v3.0.1) and its [multilingual model](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-large-v3.bin) transcribe locally on the controller. Review the draft before sending it to Interaction.
@@ -183,9 +196,20 @@ Desktop  ←── 局域网配对 ──→  Host  ←──→  Codex（三个
 
 想暂停时，请交流组打开游戏菜单，等菜单出现并收到确认。要结束会话，点「立即停止」并查看收尾结果。超时或断线时，可能还无法确认 AI 是否已交还控制权。请先检查 Host 和游戏画面，确认停止后再开始新会话。
 
+<a id="known-issues-zh-hans"></a>
+
+### 已知问题 · 0.1.0-beta.6
+
+**关卡中途的剧情结束后，游戏可能停在暂停菜单。** Host 在交还操作权时打开了菜单，随后又一直等这个菜单关闭。如果剧情已经结束，画面没有胜利或失败窗口，而且你希望继续，可以对交流组说 **“继续当前关卡”**，再等交接完成提示。一次战役实测中，这样恢复了游戏。仅凭暂停无法判断关卡是否结束。
+
+- **操作组可能错过反应时机。** 威胁会唤醒当前等待，但操作组可能在同一个循环里立刻再次等待，未及时重新判断。正在执行的一连串命令也可能拖慢反应。一次战斗中，从首次受击警报到请求撤退约隔了 8.5 秒。第一队已无法选中，后续命令也没有执行。
+- **命令执行成功也可能选错单位。** 多种单位重叠时，按位置选择后立即下令可能调错队伍。实测中曾把工蜂当成作战单位送进坑道。
+- **交流组可能答非所问。** 一次请求继续游戏后，交流组回复了一句无关文字。原因和发生频率尚不清楚。操作权是否已交回，请看交接完成提示。
+- **战术组在密集战报下可能反复申请待命。** 有新消息或警报时，Host 会拒绝依据旧战报发出的待命请求，让战术组先处理新信息。反复尝试会增加模型调用次数，期间操作组仍能行动。
+
 ### 已知限制、消耗与数据
 
-- **版本兼容。** MOD 兼容性未经验证。请用 Host 所选的 `v67` API 源码编译配套的原生桥和加载器。较早的 `v66` 构建可能缺少新观察能力。
+- **版本兼容。** MOD 兼容性未经验证。请用 Host 所选的 `v68` API 源码编译配套的原生桥和加载器。较早的 `v67` 构建可能缺少新观察能力。
 - 三个角色并行使用账号额度。长局可能遇到上下文压缩或限流等待。操作角色压缩上下文期间，Host 可能暂停游戏。每关没有可靠的固定费用估计。
 - 游戏电脑会将角色需要的文字、画面等输入发送给模型服务。本地历史可能包含对话、日志和画面截图。公开版 Host 默认在可清理历史达到 **1,024 MiB** 时启动清理。可在 Desktop 的「设置… → 历史记录…」查看。存档、恢复数据、知识和经验不在清理范围内。
 - [本地经验检索](packaging/RAG_MODELS.md)在 Host 上使用 CPU 模型，模型不可用时仍可用关键词查询。语音输入可选。[Whisper Desktop](https://github.com/AtomicError/whisper-desktop/releases/tag/v3.0.1) 和[多语种模型](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-large-v3.bin)在操作电脑上本地转写。核对草稿后再发给交流角色。
@@ -284,9 +308,20 @@ Desktop  ←─ 區域網路配對 ─→  Host  ←──→  Codex（三個角
 
 想暫停時，請交流組開啟遊戲選單，等選單出現並收到確認。要結束工作階段，按「立即停止」並查看結果。逾時或斷線時，可能還無法確認 AI 是否已交還控制權。請先檢查 Host 和遊戲畫面，確認停止後再開始新的工作階段。
 
+<a id="known-issues-zh-hant"></a>
+
+### 已知問題 · 0.1.0-beta.6
+
+**關卡中途的劇情結束後，遊戲可能停在暫停選單。** Host 在交還操作權時開啟了選單，隨後又一直等這個選單關閉。如果劇情已經結束，畫面沒有勝利或失敗視窗，而且你希望繼續，可以對交流組說 **「繼續目前的關卡」**，再等交接完成提示。一次戰役實測中，這樣恢復了遊戲。僅憑暫停無法判斷關卡是否結束。
+
+- **操作組可能錯過反應時機。** 威脅會喚醒當前的等待，但操作組可能在同一個迴圈裡立刻再次等待，未及時重新判斷。執行中的一連串命令也可能拖慢反應。一次戰鬥中，從首次遇襲警報到請求撤退約隔了 8.5 秒。第一隊已無法選取，後續命令也沒有執行。
+- **命令執行成功也可能選錯單位。** 多種單位重疊時，按位置選取後立即下令可能調錯隊伍。實測中曾把工蜂當成作戰單位送進坑道。
+- **交流組可能答非所問。** 一次請求繼續遊戲後，交流組回覆了一句無關文字。原因和發生頻率尚不清楚。操作權是否已交回，請看交接完成提示。
+- **戰術組在戰報密集時可能反覆申請待命。** 有新訊息或警報時，Host 會拒絕根據舊戰報送出的待命請求，讓戰術組先處理新資訊。反覆嘗試會增加模型呼叫次數，期間操作組仍能行動。
+
 ### 已知限制、用量與資料
 
-- **版本相容性。** MOD 相容性未經驗證。請用 Host 所選的 `v67` API 原始碼編譯配套的原生橋接程式和載入器。較早的 `v66` 版本可能缺少新的觀察能力。
+- **版本相容性。** MOD 相容性未經驗證。請用 Host 所選的 `v68` API 原始碼編譯配套的原生橋接程式和載入器。較早的 `v67` 版本可能缺少新的觀察能力。
 - 三個角色同時使用帳號額度。長時間遊玩可能遇到上下文壓縮或流量限制。操作角色壓縮上下文期間，Host 可能會暫停遊戲。每關沒有可靠的固定費用估計。
 - 遊戲電腦會將角色需要的文字、畫面等輸入傳送給模型服務。本機歷史記錄可能包含對話、日誌和螢幕擷取畫面。公開版 Host 預設在可清理的歷史記錄達到 **1,024 MiB** 時開始清理。可在 Desktop 的「設定… → 歷史記錄…」查看。存檔、復原資料、知識和經驗不在清理範圍內。
 - [本機經驗搜尋](packaging/RAG_MODELS.md)在 Host 上使用 CPU 模型，模型無法使用時仍可用關鍵字查詢。語音輸入為選用功能。[Whisper Desktop](https://github.com/AtomicError/whisper-desktop/releases/tag/v3.0.1) 和[多語言模型](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-large-v3.bin)在操作電腦上進行本機轉錄。核對草稿後再傳給交流角色。

@@ -103,13 +103,14 @@ export function omitCachedCombatEffects(record){
   const stripView=view=>{
     if(!isObject(view))return;
     delete view.visible_effects;
+    delete view.ground_remains;
     delete view.interceptors;
   };
   const strip=row=>{
     if(Array.isArray(row?.visible_states))row.visible_states=row.visible_states.filter(state=>!effects.includes(state));
   };
   if(record.source==='observe_view'&&record.update==='patch'&&isObject(record.result?.set)){
-    const transient=/^\/(visible_effects|interceptors)(?:\/|$)/;
+    const transient=/^\/(visible_effects|ground_remains|interceptors)(?:\/|$)/;
     if(Array.isArray(record.result.remove))
       record.result.remove=record.result.remove.filter(path=>!transient.test(path));
     const set=record.result.set;

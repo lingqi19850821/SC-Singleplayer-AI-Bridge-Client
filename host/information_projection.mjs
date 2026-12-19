@@ -117,6 +117,8 @@ function capabilitiesDelta(before,after){
   return {upsert,remove};
 }
 
+const persistentTables=['building_changes','building_memory','resource_changes','resource_memory'];
+
 export function deltaRecord(record,previous,roster=null){
   if(!object(previous)||!object(record.result)||record.update!=='replace')return null;
   const {source,result}=record;
@@ -130,7 +132,12 @@ export function deltaRecord(record,previous,roster=null){
     // Threat counts and visible effects are specific to this interval, even
     // when their values happen to be identical to the previous digest.
     delta=changedFields(previous,result,['run_ref','action_seq','threat_summary','visible_unit_effects',
-      'viewport_interceptors','recent_interceptors']);
+      'viewport_interceptors','recent_interceptors',...persistentTables]);
+    // Omission leaves the independently maintained map tables intact.
+    if(source==='tactics_macro_digest'&&delta.clear){
+      delta.clear=delta.clear.filter(k=>!persistentTables.includes(k));
+      if(!delta.clear.length)delete delta.clear;
+    }
     if(owns(delta,field)){
       const diff=capabilitiesDelta(previous[field],result[field]);
       if(diff){delete delta[field];delta.capability_changes=diff;}

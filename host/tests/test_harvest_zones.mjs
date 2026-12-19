@@ -48,13 +48,19 @@ test('other roles retain the existing summary and source boundaries',()=>{
   for(const role of ['interaction','tactics']) assert.doesNotMatch(rolePrompt(role),/harvest_zones/);
 });
 
-test('only Operator gets the moving larva and omitted position warning, without a fixed siting rule',()=>{
+test('only Operator gets larva movement limits for single and mixed selections',()=>{
   const reminder = /Larvae move around.*Hatchery.*block construction/i;
+  const orders = /ignore all movement orders, whether selected alone or with other units/i;
   const operator = rolePrompt('operator');
   assert.match(operator, reminder);
-  assert.match(operator, /API omits their live positions/);
+  const larva = operator.split(/\r?\n- /).find(item => item.startsWith('Larvae ')) ?? '';
+  assert.match(larva.replace(/\s+/g, ' '), orders);
+  assert.match(larva, /API omits their live positions/);
   assert.doesNotMatch(operator, /place buildings a little farther away/);
-  for (const role of ['interaction', 'tactics']) assert.doesNotMatch(rolePrompt(role), reminder);
+  for (const role of ['interaction', 'tactics']) {
+    assert.doesNotMatch(rolePrompt(role), reminder);
+    assert.doesNotMatch(rolePrompt(role), orders);
+  }
 });
 
 test('manual and operator describe a display field, placement remains unchanged',()=>{

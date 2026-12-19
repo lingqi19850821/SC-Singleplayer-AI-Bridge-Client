@@ -214,23 +214,26 @@ class HostSettingsTest(unittest.TestCase):
                        return_value=PureWindowsPath("D:/Starcraft/StarCraft.exe")):
                 self.assertTrue(native_game_supported())
 
-    def test_v67_loader_arguments_follow_the_candidate_version(self):
+    def test_v68_loader_arguments_follow_the_candidate_version(self):
         game = r"D:\Games\星际 争霸\StarCraft.exe"
-        with TemporaryDirectory(prefix="scapi-native-v67-") as directory:
+        with TemporaryDirectory(prefix="scapi-native-v68-") as directory:
             root = Path(directory).resolve()
             stage = root / "build" / "stage5"
-            versions = {67: "selected_path", 66: "selected_path", 65: "selected_path", 64: "selected_path", 63: "selected_path", 62: "selected_path",
+            versions = {68: "selected_path", 67: "selected_path", 66: "selected_path", 65: "selected_path", 64: "selected_path", 63: "selected_path", 62: "selected_path",
                         61: "gas_depletion", 60: "offscreen_alerts", 49: "minimap_ping"}
             values = {}
             for version, suffix in versions.items():
-                prefix = "" if version == 67 else f"PRIOR_V{version}_"
+                prefix = "" if version == 68 else f"PRIOR_V{version}_"
                 values[prefix + "CANDIDATE"] = str(stage / f"scapi_stage5_v{version}_{suffix}.dll")
                 values[prefix + "NEXT_CANDIDATE"] = str(stage / f"scapi_stage5_v{version}_next_episode.dll")
             module = _load_native_module(root, values)
-            self.assertEqual(module.LOADER, stage / "stage5_loader_v67_selected_path.exe")
-            self.assertEqual(module.NEXT_LOADER, stage / "stage5_loader_v67_next_episode.exe")
+            self.assertEqual(module.LOADER, stage / "stage5_loader_v68_selected_path.exe")
+            self.assertEqual(module.NEXT_LOADER, stage / "stage5_loader_v68_next_episode.exe")
             token = "a" * 32
             episode = stage / "episodes" / token
+            old_api = _load_native_module(root, {
+                field: values["PRIOR_V67_" + field] for field in ("CANDIDATE", "NEXT_CANDIDATE")
+            })
             for version, suffix in versions.items():
                 extra = [game] if version >= 62 else []
                 for name in (suffix, "next_episode"):
@@ -239,6 +242,9 @@ class HostSettingsTest(unittest.TestCase):
                         loader = stage / f"stage5_loader_v{version}_{name}.exe"
                         self.assertEqual(module.loader_arguments(42, path, game=game),
                                          [str(loader), "42", str(path), *extra])
+                        if version == 67:
+                            self.assertEqual(old_api.loader_arguments(42, path, game=game),
+                                             [str(loader), "42", str(path), game])
                 with self.subTest(version=version, name="episode"):
                     path = episode / f"scapi_stage5_v{version}_episode_{token}.dll"
                     loader = episode / f"stage5_loader_v{version}_episode_{token}.exe"
@@ -252,7 +258,7 @@ class HostSettingsTest(unittest.TestCase):
                              [str(loader), "42", str(path), game])
             with self.assertRaisesRegex(ValueError, "game_executable_invalid"):
                 module.loader_arguments(42, game=r"D:\Other.exe")
-            for dll_version, loader_version in ((68, 68), (67, 66), (66, 67), (66, 65), (65, 64), (64, 61)):
+            for dll_version, loader_version in ((69, 69), (68, 67), (67, 68), (67, 66), (66, 67), (66, 65), (65, 64), (64, 61)):
                 with self.subTest(dll_version=dll_version, loader_version=loader_version):
                     path = episode / f"scapi_stage5_v{dll_version}_episode_{token}.dll"
                     loader = episode / f"stage5_loader_v{loader_version}_episode_{token}.exe"
@@ -267,6 +273,8 @@ class HostSettingsTest(unittest.TestCase):
             values = {"CANDIDATE": str(stage / "scapi_stage5_v64_selected_path.dll"),
                       "NEXT_CANDIDATE": str(stage / "scapi_stage5_v64_next_episode.dll")}
             for field, filename in (
+                    ("CANDIDATE", "scapi_stage5_v69_selected_path.dll"),
+                    ("CANDIDATE", "scapi_stage5_v68_selected_path.dll"),
                     ("CANDIDATE", "scapi_stage5_v67_selected_path.dll"),
                     ("CANDIDATE", "scapi_stage5_v66_selected_path.dll"),
                     ("CANDIDATE", "scapi_stage5_v64_other.dll"),

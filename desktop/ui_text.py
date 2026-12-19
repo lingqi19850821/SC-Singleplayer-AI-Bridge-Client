@@ -169,6 +169,9 @@ REVIEW_TEXT = {
 
 CATALOG = {
     **REVIEW_TEXT,
+    "【系统提示】{role}的模型服务已满载，正在等待重试。": (
+        "[System] {role} is waiting to retry because the model is at capacity.",
+        "【系統提示】{role}的模型服務已滿載，正在等待重試。"),
     "【系统提示】{role}触发了 HTTP 429。": (
         "[System] {role} received HTTP 429.", "【系統提示】{role}觸發了 HTTP 429。"),
     "【系统提示】{role}的回复换行过多（{breaks} 个换行，{characters} 个正文字符）。": (

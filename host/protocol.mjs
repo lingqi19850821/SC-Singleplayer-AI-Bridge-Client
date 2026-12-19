@@ -1,6 +1,7 @@
 import {readFileSync} from 'node:fs';
 import {ACTION_TOOL,CONTEXT_READY_TOOL,ACTIONS} from './codex_player_driver.mjs';
 import {REFERENCE_TOOL} from './player_reference.mjs';
+import {TACTICS_WAIT_TOOL} from './tactics_wait.mjs';
 
 import {ROLES,NEIGHBORS} from '../shared/protocol.mjs';
 export {ROLES,NEIGHBORS};
@@ -90,7 +91,7 @@ export const DEFEAT_RECOVERY_TOOL={type:'function',name:'scapi_defeat_recovery',
 export function roleTools(role){
   if(!ROLES.includes(role))throw new Error('unknown role');
   return [REFERENCE_TOOL,SEND_TOOL,EXPERIENCE_TOOL,API_FEEDBACK_TOOL,...(role==='interaction'?[SESSION_OBSERVATION_TOOL,PLAYER_INTENT_TOOL,PLAYER_COMMAND_TOOL,SAVE_CONTEXT_TOOL,TACTICAL_CHECKPOINT_TOOL]:[SESSION_READY_TOOL]),
-    ...(role==='tactics'?[DEFEAT_RECOVERY_TOOL]:[]),
+    ...(role==='tactics'?[DEFEAT_RECOVERY_TOOL,TACTICS_WAIT_TOOL]:[]),
     ...(role==='operator'?[{...ACTION_TOOL,description:'Submit one game action. The default return value is a JSON string. Parse it before reading its fields. Game information and learning arrive automatically. Look up unfamiliar operation syntax with scapi_reference; author experience through scapi_experience.',inputSchema:{...ACTION_TOOL.inputSchema,
       properties:{...ACTION_TOOL.inputSchema.properties,op:{type:'string',enum:GAME_ACTIONS}}}},CONTEXT_READY_TOOL,HANDOVER_TOOL]:[ROLE_READY_TOOL])];
 }

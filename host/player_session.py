@@ -209,8 +209,6 @@ class PlayerSession:
         'cancel_construction', 'cancel_research', 'cancel_upgrade',
         'cancel_morph', 'cancel_addon',
     ))
-    VIEWPORT_MOVE_OPS = frozenset(('camera', 'focus_selected', 'recall_view'))
-    BLIND_SCREEN_ATTACK_OPS = frozenset(('attack_move', 'patrol'))
     _BUTTON_SELECTOR_KEYS = ('button', 'button_name', 'button_slot')
     _BUTTON_FEEDBACK_REASONS = frozenset((
         'command_unavailable',
@@ -2526,20 +2524,12 @@ class PlayerSession:
         if not isinstance(steps, list) or not 1 <= len(steps) <= self.MAX_CHAIN_STEPS:
             return None, 'invalid_action_chain_length'
         normalized = []
-        seen_viewport_move = False
         for step in steps:
             if not isinstance(step, dict) or set(step) - {'op', 'args', 'purpose'}:
                 return None, 'invalid_action_chain_step'
             step_op = step.get('op')
             if not isinstance(step_op, str) or step_op not in self.CHAIN_ALLOWED_OPS:
                 return None, 'unsupported_action_chain_step_op'
-            # A ground-targeted attack after a viewport jump is blind: the
-            # screen coordinates no longer describe the pre-jump view. Minimap
-            # and world-targeted ops remain lawful after a camera move.
-            if step_op in self.BLIND_SCREEN_ATTACK_OPS and seen_viewport_move:
-                return None, 'action_chain_blind_screen_attack_after_camera'
-            if step_op in self.VIEWPORT_MOVE_OPS:
-                seen_viewport_move = True
             step_args = step.get('args', {})
             if not isinstance(step_args, dict):
                 return None, 'invalid_action_chain_step'
@@ -2940,9 +2930,16 @@ class PlayerSession:
         return ({'status': 'completed', 'completed_steps': completed, 'total_steps': len(steps),
                  'steps': executed, 'automatic_retry': False}, last_req, last_res)
 
+    @staticmethod
+    def _has_action_purpose(value):
+        # Match operatorActionError. Inspect a copy, retaining the original for review.
+        if not isinstance(value, str):
+            return False
+        text = re.sub(r'\\(?:[rntfv]|u[0-9a-f]{4}|x[0-9a-f]{2})|[\u115f\u1160\u3164\uffa0]', '', value, flags=re.I)
+        return any(char.isalnum() for char in text)
+
     def _validate_wait_until(self, request):
-        if (not isinstance(request, dict) or set(request) - {'op', 'args', 'id', 'purpose'}
-                or ('purpose' in request and (not isinstance(request['purpose'], str) or not request['purpose'].strip()))):
+        if not isinstance(request, dict) or set(request) - {'op', 'args', 'id', 'purpose'}:
             return None, 'invalid_public_arguments'
         args = request.get('args')
         allowed = {'timeout_ms', 'minerals_at_least', 'gas_at_least', 'supply_available_at_least',
@@ -2963,13 +2960,16 @@ class PlayerSession:
         wake_on_threat = args.get('wake_on_threat', True)
         if type(wake_on_threat) is not bool:
             return None, 'invalid_wait_until_arguments'
+        if not wake_on_threat:
+            return None, 'threat_wake_required'
+        if not self._has_action_purpose(request.get('purpose')):
+            return None, 'wait_purpose_required'
         return {
             'timeout_ms': timeout_ms,
             'minerals_at_least': args.get('minerals_at_least'),
             'gas_at_least': args.get('gas_at_least'),
             'supply_available_at_least': args.get('supply_available_at_least'),
             'event_kinds': frozenset(event_kinds) if event_kinds else frozenset(),
-            'wake_on_threat': wake_on_threat,
         }, None
 
     def _execute_wait_until(self, request):
@@ -3055,10 +3055,17 @@ class PlayerSession:
                     wait_cursor = page['next_cursor']
                 new_events = page.get('events') or []
                 if new_events:
+                    # The private wait cursor may wake before the normal event
+                    # page is published. Update levels without moving that cursor.
+                    if any(isinstance(ev, dict) and ev.get('kind') == 'upgrade_completed'
+                           for ev in new_events):
+                        refresh = getattr(api, 'refresh_own_grades', None)
+                        if callable(refresh) and not self._is_quiescing() and not self._wait_state_reason():
+                            refresh()
                     if any(AutomaticInformation.has_attack_location(row) for row in new_events):
                         self._poll_attack_locations()
                     seen_events.extend(new_events)
-                    if spec['wake_on_threat'] and any(isinstance(ev, dict) and ev.get('kind') in threat_kinds for ev in new_events):
+                    if any(isinstance(ev, dict) and ev.get('kind') in threat_kinds for ev in new_events):
                         return {'status': 'woken', 'triggered_by': 'threat_event',
                                 'elapsed_ms': int((time.perf_counter() - started) * 1000),
                                 'resources': last_resources, 'state': last_state, 'events': seen_events,
@@ -3137,6 +3144,8 @@ class PlayerSession:
             result={'status':'rejected','reason':'context_protection_active','command_sent':False,'automatic_retry':False}
         elif self._handoff_blocked() and op!='finish':
             result={'status':'rejected','reason':'handoff_protection_active','command_sent':False,'automatic_retry':False}
+        elif op == 'finish' and not self._has_action_purpose(request.get('purpose')):
+            result = {'status':'rejected','reason':'finish_purpose_required','command_sent':False,'automatic_retry':False}
         elif op in INFORMATION_OPS:
             result = {'status':'rejected','reason':'information_is_automatic','automatic_retry':False}
         elif op not in ('finish','resume_session') and not self._ready_emitted:

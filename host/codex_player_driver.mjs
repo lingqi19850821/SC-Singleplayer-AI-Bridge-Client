@@ -111,7 +111,7 @@ export class AppServerRpc extends EventEmitter {
   respond(id,result) {this.send({id,result});}
   async initialize() {
     const result=await this.request('initialize',{
-      clientInfo:{name:'scapi',title:'SCAPI Beta',version:'0.1.0-beta.5'},
+      clientInfo:{name:'scapi',title:'SCAPI Beta',version:'0.1.0-beta.6'},
       capabilities:{experimentalApi:true,explicitGatewayOauth:true,mcpServerOpenaiFormElicitation:true}});
     this.notify('initialized');return result;
   }
@@ -125,10 +125,22 @@ export const ACTIONS=Object.freeze([
   'cancel_upgrade','cancel_morph','cancel_addon','action_chain','wait_until','experience_record','experience_revise','experience_refute',
   'save_game','load_game','restart_mission','finish']);
 
+// Keep the Operator tool and the worker's direct JSONL entry consistent.
+// Only test for text, never evaluate the player's decision or rewrite the log.
+function operatorActionError({op,args,purpose}){
+  if(op!=='wait_until'&&op!=='finish')return null;
+  if(op==='wait_until'&&args?.wake_on_threat===false)return 'threat_wake_required';
+  const text=typeof purpose==='string'?purpose.replace(/\\(?:[rntfv]|u[0-9a-f]{4}|x[0-9a-f]{2})|[\u115f\u1160\u3164\uffa0]/gi,''):'';
+  if(!/[\p{L}\p{N}]/u.test(text))return op==='wait_until'?'wait_purpose_required':'finish_purpose_required';
+  return null;
+}
+
 export const ACTION_TOOL={type:'function',name:'scapi_action',
   description:'Submit one game action or authored experience. Game information and learning arrive automatically. If operation usage is unknown, look up its authoritative syntax with scapi_reference; known usage needs no lookup.',
-  inputSchema:{type:'object',properties:{op:{type:'string',enum:ACTIONS},args:{type:'object'},
-    purpose:{type:'string'},compact_feedback:{type:'boolean',description:'Share identical ticket fields in button_base and use one ASCII placement grid.'},
+  inputSchema:{type:'object',properties:{op:{type:'string',enum:ACTIONS},
+    args:{type:'object',description:'For wait_until, omit wake_on_threat or use true. Setting false is always rejected, even for expected attacks.'},
+    purpose:{type:'string',description:'Required for wait_until and finish. Briefly explain the need for this delay or for ending the session. Recorded for review.'},
+    compact_feedback:{type:'boolean',description:'Share identical ticket fields in button_base and use one ASCII placement grid.'},
     placement_image:{type:'boolean',description:'Attach a PNG alongside the JSON placement grid.'}},required:['op'],additionalProperties:false}};
 
 export const CONTEXT_READY_TOOL={type:'function',name:'scapi_context_ready',
@@ -745,6 +757,13 @@ export class CodexPlayerDriver extends EventEmitter {
         if (['placement_image','compact_feedback'].some(key=>Object.hasOwn(p.arguments,key)&&typeof p.arguments[key]!=='boolean')) {
           this.replyAction(message, actionToolResult({status:'rejected',reason:'invalid_public_arguments',
             command_sent:false}, false));return;
+        }
+        const reason=operatorActionError(p.arguments);
+        if(reason){
+          const response={result:{status:'rejected',reason,command_sent:false,automatic_retry:false}};
+          this.recordAction(message,response);
+          this.replyAction(message,actionToolResult(response,false));
+          return;
         }
         await this.transportReady;
         if(this.closing||this.failed||protectedNow()) {
