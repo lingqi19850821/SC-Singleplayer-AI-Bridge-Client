@@ -61,8 +61,8 @@ test('thread creation carries compaction and learning rules without granting ano
     assert.doesNotMatch(text,/keep (?:other|non-tool) output empty or minimal/i);
     assert.match(text,/Both use tools for communication\. Only Interaction addresses the player\./);
     assert.match(text,/real-time strategy \(RTS\)/);
-    assert.match(text,/Never disable automatic game information, attack alerts or threat wake-ups/i);
-    assert.match(text,/even when (?:the )?attack is expected/i);
+    assert.match(text,/automatic game information and attack alerts stay on/i);
+    assert.doesNotMatch(text,/never disable .*threat wake-ups/i);
     assert.match(text,/single-selected.*stable for two continuous seconds/);
     assert.match(text,/without explaining what an ability does/);
     assert.doesNotMatch(text,/One worker extracts|aligned_to_parent|design concrete experiments|experiment target|queue routine production|victim_entity_token/i);
@@ -74,18 +74,22 @@ test('thread creation carries compaction and learning rules without granting ano
   }
 });
 
-test('Operator action schema, prompt and lookup agree on mandatory reasons and threat wake',()=>{
+test('Operator action schema, prompt and lookup separate optional waits from required finish reasons',()=>{
   const tool=roleTools('operator').find(t=>t.name==='scapi_action');
   const fields=tool.inputSchema.properties;
   assert.deepEqual(tool.inputSchema.required,['op']);
-  assert.match(fields.purpose.description,/required.*wait_until.*finish/i);
-  assert.match(fields.args.description,/wake_on_threat.*false.*rejected/i);
+  assert.match(fields.purpose.description,/optional for wait_until.*required only for finish/i);
+  for(const source of [fields.args.description,flatten(rolePrompt('operator')),manual('op','wait_until')]){
+    assert.match(source,/wake_on_threat defaults to false.*true/i);
+    assert.match(source,/event_kinds/i);
+    assert.doesNotMatch(source,/threat_wake_required|false is always rejected/i);
+  }
   for(const source of [flatten(rolePrompt('operator')),manual('op','wait_until')]){
-    assert.match(source,/wait_until.*purpose/i);
-    assert.match(source,/wake_on_threat.*false.*rejected/i);
+    assert.match(source,/wait_until.*purpose is optional/i);
+    assert.match(source,/named threats.*automatic reports and attack alerts continue/i);
     assert.match(source,/events.*array/i);
   }
-  assert.match(manual('op','finish'),/purpose/);
+  assert.match(manual('op','finish'),/requires top-level purpose/i);
   assert.match(flatten(rolePrompt('operator')),/only when.*requires time/i);
 });
 

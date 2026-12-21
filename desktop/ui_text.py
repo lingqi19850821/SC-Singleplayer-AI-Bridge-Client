@@ -84,6 +84,38 @@ def localize(source):
     return source
 
 
+_OUTCOME_READY = "剧情结束，战术和操作均已就绪，已恢复 API 控制。"
+_OUTCOME_RESUMED = "终局核查恢复完成，操作组已就绪并恢复 API 控制。"
+_OUTCOME_UNCONFIRMED = "终局核查未确认当前画面：{reason}。保留当前暂停，等待明确指令。"
+_SCRIPT_RECEIPTS = {
+    "running": "脚本运行中",
+    "yielded": "脚本已返回中间状态，等待最终结果",
+    "completed": "脚本已完成",
+    "failed": "脚本执行失败",
+    "interrupted": "脚本已中断",
+}
+
+
+def localize_outcome_notice(body):
+    """Only match the supervisor's exact templates. Preserve the supplied failure reason."""
+    if _language == "zh-Hans" or not isinstance(body, str):
+        return body
+    if body in (_OUTCOME_READY, _OUTCOME_RESUMED):
+        return translate(body)
+    start, end = _OUTCOME_UNCONFIRMED.split("{reason}")
+    if body.startswith(start) and body.endswith(end):
+        reason = body[len(start):-len(end)]
+        if reason:
+            if reason == "画面不明":
+                reason = translate(reason)
+            return translate(_OUTCOME_UNCONFIRMED).format(reason=reason)
+    return body
+
+
+def localize_script_receipt(detail):
+    return translate(_SCRIPT_RECEIPTS[detail]) if detail in _SCRIPT_RECEIPTS else detail
+
+
 def localize_review(body, parts):
     """Localize Host status phrases only. Retain the Host text on version mismatch."""
     if _language == "zh-Hans" or not isinstance(body, str) or not isinstance(parts, list) or not parts:
@@ -169,6 +201,21 @@ REVIEW_TEXT = {
 
 CATALOG = {
     **REVIEW_TEXT,
+    _OUTCOME_READY: (
+        "The cutscene has ended. Tactics and Operator are ready. API control has resumed.",
+        "劇情結束，戰術和操作均已就緒，已恢復 API 控制。"),
+    _OUTCOME_RESUMED: (
+        "Recovery after the end-of-mission check is complete. Operator is ready and has resumed API control.",
+        "終局核查恢復完成，操作組已就緒並恢復 API 控制。"),
+    _OUTCOME_UNCONFIRMED: (
+        "The end-of-mission check could not confirm the current screen ({reason}). The game remains paused until you give an explicit instruction.",
+        "終局核查未確認目前畫面：{reason}。保留目前暫停，等待明確指令。"),
+    "画面不明": ("unidentified screen", "畫面不明"),
+    "脚本运行中": ("Script running", "腳本執行中"),
+    "脚本已返回中间状态，等待最终结果": ("Script yielded, final result pending", "腳本已回傳中間狀態，等待最終結果"),
+    "脚本已完成": ("Script completed", "腳本已完成"),
+    "脚本执行失败": ("Script failed", "腳本執行失敗"),
+    "脚本已中断": ("Script interrupted", "腳本已中斷"),
     "【系统提示】{role}的模型服务已满载，正在等待重试。": (
         "[System] {role} is waiting to retry because the model is at capacity.",
         "【系統提示】{role}的模型服務已滿載，正在等待重試。"),
@@ -227,6 +274,45 @@ CATALOG = {
     "窗口不符": ("Mismatch", "視窗不符"),
     "已回报": ("Reported", "已回報"),
     "未创建": ("Not created", "未創建"),
+    "空闲": ("Idle", "閒置"),
+    "接收信息": ("Receiving", "接收訊息"),
+    "等待模型响应": ("Waiting for model", "等待模型回應"),
+    "推理中": ("Reasoning", "推理中"),
+    "执行脚本": ("Running script", "執行腳本"),
+    "执行游戏操作": ("Game action", "執行遊戲操作"),
+    "等待游戏条件": ("Waiting for game", "等待遊戲條件"),
+    "压缩中": ("Compacting", "壓縮中"),
+    "恢复中": ("Recovering", "恢復中"),
+    "角色不可用": ("Unavailable", "角色無法使用"),
+    "{seconds} 秒": ("{seconds} s", "{seconds} 秒"),
+    "查看此角色的公开脚本和历史": ("View this role’s public scripts and history", "查看此角色的公開腳本與歷史"),
+    "脚本库": ("Script library", "腳本庫"),
+    "连接主机后可查看脚本库。": ("Connect to the Host to view the script library.", "連線至主機後即可查看腳本庫。"),
+    "当前脚本": ("Current script", "目前腳本"),
+    "调用历史": ("Call history", "呼叫歷史"),
+    "已保存函数": ("Saved functions", "已儲存函式"),
+    "所有版本": ("All versions", "所有版本"),
+    "刷新脚本": ("Refresh", "重新整理"),
+    "查看引用函数": ("View dependency", "查看引用函式"),
+    "加载后续源码": ("Load more code", "載入後續原始碼"),
+    "公开脚本（只读）": ("Public scripts (read-only)", "公開腳本（唯讀）"),
+    "正在读取脚本…": ("Loading scripts…", "正在讀取腳本…"),
+    "脚本读取未确认，请刷新重试。": ("Could not load the script. Refresh to retry.", "無法確認腳本讀取結果，請重新整理再試。"),
+    "当前没有公开脚本。": ("No public script is running.", "目前沒有公開腳本。"),
+    "脚本可能包含敏感信息，主机已隐藏内容。": (
+        "The host hid this script because it may contain sensitive information.",
+        "腳本可能包含敏感資訊，主機已隱藏內容。"),
+    "脚本元数据过大，无法显示。": (
+        "The script metadata is too large to display.", "腳本中繼資料過大，無法顯示。"),
+    "选择记录查看源码": ("Select a record to view its source", "選擇記錄查看原始碼"),
+    "没有相关记录。": ("No records found.", "沒有相關記錄。"),
+    "只读快照，刷新可查看最新状态。调用记录不代表执行成功。": (
+        "Read-only snapshot. Refresh for updates. A recorded call does not confirm success.",
+        "唯讀快照，重新整理可查看最新狀態。呼叫記錄不代表執行成功。"),
+    "已淘汰": ("Retired", "已淘汰"),
+    "来源": ("Source", "來源"),
+    "回执": ("Receipt", "回執"),
+    "说明": ("Description", "說明"),
     "按所选配置创建三个角色": ("Create the three roles", "按所選配置創建三個角色"),
     "开始本关": ("Start mission", "開始本關"),
     "进入下一关": ("Next mission", "進入下一關"),

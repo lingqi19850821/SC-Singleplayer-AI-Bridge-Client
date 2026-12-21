@@ -133,6 +133,8 @@ def read_player_input(stream, incoming, eof, quiescing):
         for sequence,line in enumerate(stream):
             try:kind=json.loads(line).get('type')
             except (ValueError,AttributeError):kind=None
+            # interrupt_action stays FIFO with its target. Only the worker
+            # handling that target may consume it at a safe boundary.
             priority=0 if kind in ('host_control','role_protection_control','session_control') else 1 if kind=='delivery_ack' else 2
             incoming.put((priority,sequence,(time.perf_counter_ns(),line)))
     except Exception:
@@ -360,6 +362,53 @@ class PlayerSession:
             if not q.queue or q.queue[0] != expected:
                 return None
             return heapq.heappop(q.queue)
+
+    def _answer_interrupt(self, control, request=None):
+        args = control.get('args')
+        valid = (set(control) == {'type', 'id', 'args'}
+                 and isinstance(control['id'], str) and re.fullmatch(r'control-[0-9]+', control['id'])
+                 and isinstance(args, dict) and set(args) == {'request_id', 'reason'}
+                 and isinstance(args['request_id'], str) and re.fullmatch(r'lean-[0-9]+', args['request_id'])
+                 and args['reason'] in ('role_message', 'operator_interrupt'))
+        if not valid:
+            result = {'status': 'rejected', 'reason': 'invalid_interrupt_arguments'}
+        elif not request or request.get('id') != args['request_id']:
+            result = {'status': 'rejected', 'reason': 'request_not_active'}
+        elif not (request.get('op') == 'wait_until' or
+                  (request.get('op') == 'action_chain' and args['reason'] == 'operator_interrupt')):
+            result = {'status': 'rejected', 'reason': 'request_not_interruptible'}
+        else:
+            result = {'status': 'accepted'}
+        self._emit({'type': 'interrupt_action_result', 'id': control.get('id'), 'result': result})
+        return args['reason'] if result['status'] == 'accepted' else None
+
+    def _take_action_interrupt(self, request):
+        """Leave EOF, protection, heartbeats, ACKs and other actions alone."""
+        q = getattr(self, '_incoming_queue', None)
+        while q is not None and not self._is_quiescing():
+            with q.mutex:
+                if not q.queue or q.queue[0][0] <= 0:
+                    return None
+                # A delivery ACK may be ahead of the next ordinary wire line.
+                item = min((entry for entry in q.queue if entry[0] == 2), default=None)
+            if item is None:
+                return None
+            value = self._queued_control_value(item)
+            if not value or value.get('type') != 'interrupt_action':
+                return None
+            protected = self._wait_state_reason()
+            if protected:
+                return protected
+            with q.mutex:
+                if self._is_quiescing() or q.queue[0][0] <= 0:
+                    return None
+                # The stdin thread only appends. This worker is the sole consumer.
+                q.queue.remove(item)
+                heapq.heapify(q.queue)
+            reason = self._answer_interrupt(value, request)
+            if reason:
+                return reason
+        return None
 
     def _wait_control_action(self):
         """Classify the queue head; never dispatch a non-readonly control."""
@@ -2582,7 +2631,7 @@ class PlayerSession:
                 pass
             return None
 
-    def _wait_chain_interval(self, last_step_at):
+    def _wait_chain_interval(self, last_step_at, request):
         interval = getattr(self, '_chain_interval_seconds', self.ACTION_INTERVAL_MS / 1000.0)
         if interval <= 0 or last_step_at is None:
             return None
@@ -2591,7 +2640,7 @@ class PlayerSession:
         while True:
             # Drain observe/health inline so pacing neither starves heartbeats
             # nor mistakes them for gameplay-loss interrupts.
-            reason = self._drain_readonly_controls()
+            reason = self._drain_readonly_controls() or self._take_action_interrupt(request)
             if reason is not None:
                 return reason
             self._poll_attack_locations()
@@ -2830,12 +2879,12 @@ class PlayerSession:
             # mutating priority-0 control or gameplay-loss receipt must stop the
             # chain before the next native command. Mutating controls stay
             # queued for the main loop.
-            control_reason = self._drain_readonly_controls()
+            control_reason = self._drain_readonly_controls() or self._take_action_interrupt(request)
             if control_reason is not None:
                 return self._chain_interrupted(control_reason, completed, len(steps),
                                                index, executed, last_req, last_res)
             if index > 0:
-                wait_reason = self._wait_chain_interval(last_step_at)
+                wait_reason = self._wait_chain_interval(last_step_at, request)
                 if wait_reason is not None:
                     return self._chain_interrupted(wait_reason, completed, len(steps),
                                                    index, executed, last_req, last_res)
@@ -2882,6 +2931,13 @@ class PlayerSession:
                 if isinstance(preview, dict) and preview.get('status') == 'outcome_unknown':
                     self.runtime.failed = True
                     raise RuntimeError('placement preview outcome unknown; no command issued or retried')
+            # Resolution and placement preview can take a mailbox round trip.
+            # Recheck before publication, never retroactively cancel a sent step.
+            control_reason = (self._drain_readonly_controls() or self._wait_state_reason()
+                              or self._take_action_interrupt(request))
+            if control_reason:
+                return self._chain_interrupted(control_reason, completed, len(steps),
+                                               index, executed, last_req, last_res)
             try:
                 if audit_client is not None:
                     audit_client._completed_action = None
@@ -2957,12 +3013,10 @@ class PlayerSession:
             if (not isinstance(event_kinds, list) or len(event_kinds) > 16
                     or any(not isinstance(item, str) or not item.strip() for item in event_kinds)):
                 return None, 'invalid_wait_until_arguments'
-        wake_on_threat = args.get('wake_on_threat', True)
+        wake_on_threat = args.get('wake_on_threat', False)
         if type(wake_on_threat) is not bool:
             return None, 'invalid_wait_until_arguments'
-        if not wake_on_threat:
-            return None, 'threat_wake_required'
-        if not self._has_action_purpose(request.get('purpose')):
+        if 'purpose' in request and not self._has_action_purpose(request['purpose']):
             return None, 'wait_purpose_required'
         return {
             'timeout_ms': timeout_ms,
@@ -2970,7 +3024,131 @@ class PlayerSession:
             'gas_at_least': args.get('gas_at_least'),
             'supply_available_at_least': args.get('supply_available_at_least'),
             'event_kinds': frozenset(event_kinds) if event_kinds else frozenset(),
+            'wake_on_threat': wake_on_threat,
         }, None
+
+    def _can_refresh_action(self):
+        return (self._armed and not self._has_priority_input() and not self._wait_state_reason()
+                and not getattr(self, '_observation_fault', None)
+                and callable(getattr(self.runtime, '_ready', None)) and self.runtime._ready())
+
+    def _refresh_failure(self, error):
+        # Preserve the known outcome. A timed-out probe can still own the
+        # mailbox, and a failed durable handoff must stop subsequent work.
+        try:
+            if self._hold_readonly_probe(error):
+                return 'readonly_probe_pending'
+        except Exception:
+            pass
+        self._observation_fault = str(error)
+        try:
+            self._private({'refresh_failed': traceback.format_exc(), 'automatic_retry': False})
+        except Exception:
+            pass
+        return 'observation_delivery_failed'
+
+    def _refresh_current_view(self, events=(), *, control_tick=None):
+        """Try one legal dynamic frame. The ordinary outbox still owns delivery."""
+        automatic = self.automatic
+        schedule = getattr(automatic, 'schedule', None)
+        pending = {'status': 'not_ready'}
+        if events:
+            pending['event_tick_ms'] = events[-1].get('observed_tick_ms')
+        try:
+            if schedule is None or not self._can_refresh_action():
+                return dict(pending, reason='observation_unavailable')
+            from scapi.observation_schedule import later_tick
+            automatic._inspect_hints(time.monotonic())
+            if not schedule.can_sample:
+                return dict(pending, reason='view_unavailable')
+            if any(r['source'] in ('observe_view', 'knowledge_updates')
+                   for r in automatic._scan_records or ()):
+                automatic.flush_partial()
+            if not self._can_refresh_action():
+                return dict(pending, reason='observation_unavailable')
+            ticks = [ev.get('observed_tick_ms') for ev in events]
+            if control_tick is not None:
+                ticks.append(control_tick)
+            sample = automatic._observe_dynamic_view(
+                timeout=self.ACTION_INTERVAL_MS / 1000.0, finished=ticks[-1] if ticks else None, tail=True)
+            tick = sample.get('observed_tick_ms')
+            pending['observed_tick_ms'] = tick
+            if (sample['status'] != 'observed' or type(tick) is not int or not 0 <= tick <= 0xffffffff
+                    or not all(later_tick(tick, earlier) or (type(earlier) is int and tick == earlier)
+                               for earlier in ticks)):
+                schedule.view_at = 0.0
+                return dict(pending, reason='fresh_view_unconfirmed')
+            # A position-only change can normally wait for its cadence. This
+            # response is a boundary, but never force an ACK or wait for one.
+            if self._emitted and not self._has_priority_input():
+                self._drain_queued_delivery_acks()
+            if not automatic.delivery.blocked():
+                automatic.delivery.flush(boundary=True)
+            return dict(pending, status='fresh')
+        except Exception as error:
+            return dict(pending, reason=self._refresh_failure(error))
+
+    def _interrupt_feedback(self, request, result):
+        unavailable = {'schema': 'scapi.action-feedback.v1', 'status': 'unavailable',
+                       'reason': 'control_unconfirmed', 'non_atomic': True}
+        result['view_refresh'] = {'status': 'not_ready', 'reason': 'control_unconfirmed'}
+        if not self._can_refresh_action() or self.automatic is None:
+            return unavailable
+        schedule = getattr(self.automatic, 'schedule', None)
+        if schedule is not None:
+            self.automatic._inspect_hints(time.monotonic())
+            if not schedule.can_sample or not self._can_refresh_action():
+                return unavailable
+        state = self.runtime.api.control_state()
+        if state.get('status') == 'outcome_unknown':
+            self.runtime.failed = True
+        if (state.get('status') != 'observed' or state.get('control') != 'player'
+                or state.get('actions_allowed') is not True or not self._can_refresh_action()):
+            return unavailable
+        # Use the outer request, never the last step's cached selection. Probe
+        # the actual current ticket and card without issuing an ESC or target.
+        feedback = self.automatic.action_feedback(request, result, enrich_selection=True)
+        card = feedback.get('command_card') or {}
+        current = card.get('result') or {}
+        mode = current.get('mode') if card.get('fresh') and current.get('status') == 'observed' else None
+        target = feedback.get('target')
+        ticket = ((feedback.get('selection') or {}).get('result') or {}).get('selection')
+        if (mode not in ('placing', 'targeting') or mode != feedback.get('mode')
+                or not isinstance(target, dict) or not isinstance(ticket, dict)
+                or any(target.get(k) != ticket.get(k) for k in ('pid', 'process_creation', 'epoch', 'generation', 'count'))
+                or not self._can_refresh_action()
+                or self.runtime.api._client.peek().get('target_serial') != target.get('target_generation')):
+            feedback['target'] = None
+        feedback['mode'] = mode
+        result['view_refresh'] = self._refresh_current_view(control_tick=state.get('observed_tick_ms'))
+        return feedback
+
+    def _new_wait_events(self, rows):
+        # Journal.append rejects gaps/backfill. EventLog.read projects its
+        # ascending pages in order, possibly omitting invisible raw rows.
+        # Advance only through returned rows, never head().last_sequence
+        # (which can be pages ahead) or the opaque automatic delivery cursor.
+        scope = (self.runtime.run_ref, getattr(self.runtime.api, '_epoch', None))
+        if getattr(self, '_wait_event_scope', None) != scope:
+            self._wait_event_scope = scope
+            self._wait_event_through = None
+            self._wait_event_sequences = set()
+        # Injected event providers need not have the journal's ordering
+        # guarantee. Preserve individual identities for those streams.
+        ordered = type(self.runtime.events) is EventLog
+        fresh = []
+        for row in rows:
+            sequence = row.get('sequence') if isinstance(row, dict) else None
+            if type(sequence) is int:
+                if ((self._wait_event_through is not None and sequence <= self._wait_event_through)
+                        or sequence in self._wait_event_sequences):
+                    continue
+                if ordered:
+                    self._wait_event_through = sequence
+                else:
+                    self._wait_event_sequences.add(sequence)
+            fresh.append(row)
+        return fresh
 
     def _execute_wait_until(self, request):
         spec, invalid_reason = self._validate_wait_until(request)
@@ -2996,7 +3174,7 @@ class PlayerSession:
             if stop_reason:
                 return self._wait_interrupted(stop_reason, started,
                                               last_resources, last_state, seen_events)
-            interrupt_reason = self._wait_state_reason()
+            interrupt_reason = self._wait_state_reason() or self._take_action_interrupt(request)
             if interrupt_reason:
                 return self._wait_interrupted(interrupt_reason, started,
                                               last_resources, last_state, seen_events)
@@ -3051,9 +3229,10 @@ class PlayerSession:
                                     'command_sent': False, 'automatic_retry': False}
             if not busy and getattr(self.runtime, 'events', None) is not None:
                 page = AutomaticInformation.event_page(self.runtime.events.read(limit=64, cursor=wait_cursor))
+                previous_cursor = wait_cursor
                 if page.get('next_cursor') is not None:
                     wait_cursor = page['next_cursor']
-                new_events = page.get('events') or []
+                new_events = self._new_wait_events(page.get('events') or [])
                 if new_events:
                     # The private wait cursor may wake before the normal event
                     # page is published. Update levels without moving that cursor.
@@ -3065,16 +3244,27 @@ class PlayerSession:
                     if any(AutomaticInformation.has_attack_location(row) for row in new_events):
                         self._poll_attack_locations()
                     seen_events.extend(new_events)
-                    if any(isinstance(ev, dict) and ev.get('kind') in threat_kinds for ev in new_events):
-                        return {'status': 'woken', 'triggered_by': 'threat_event',
-                                'elapsed_ms': int((time.perf_counter() - started) * 1000),
-                                'resources': last_resources, 'state': last_state, 'events': seen_events,
-                                'command_sent': False, 'automatic_retry': False}
-                    if spec['event_kinds'] and any(isinstance(ev, dict) and ev.get('kind') in spec['event_kinds'] for ev in new_events):
-                        return {'status': 'woken', 'triggered_by': 'event_kind',
-                                'elapsed_ms': int((time.perf_counter() - started) * 1000),
-                                'resources': last_resources, 'state': last_state, 'events': seen_events,
-                                'command_sent': False, 'automatic_retry': False}
+                    matches = [ev for ev in new_events if isinstance(ev, dict) and (
+                        ev.get('kind') in spec['event_kinds'] or
+                        (spec['wake_on_threat'] and ev.get('kind') in threat_kinds))]
+                    if matches:
+                        reason = (self._drain_readonly_controls(deadline=deadline) or
+                                  self._wait_state_reason() or self._take_action_interrupt(request))
+                        if reason:
+                            return self._wait_interrupted(reason, started, last_resources, last_state, seen_events)
+                        threat = spec['wake_on_threat'] and any(ev.get('kind') in threat_kinds for ev in matches)
+                        result = {'status': 'woken', 'triggered_by': 'threat_event' if threat else 'event_kind',
+                                  'resources': last_resources, 'state': last_state, 'events': seen_events,
+                                  'command_sent': False, 'automatic_retry': False}
+                        visible = [ev for ev in matches if ev.get('offscreen') is not True and
+                                   (ev['kind'] == 'enemy_in_view' or (ev['kind'] == 'own_under_attack' and
+                                    (ev.get('feedback') == 'visible_weapon_impact' or ev.get('offscreen') is False)))]
+                        if visible:
+                            result['view_refresh'] = self._refresh_current_view(visible)
+                        result['elapsed_ms'] = int((time.perf_counter() - started) * 1000)
+                        return result
+                if page.get('has_more') and wait_cursor != previous_cursor and time.perf_counter() < deadline:
+                    continue
             now = time.perf_counter()
             if now >= deadline:
                 return {'status': 'timeout', 'triggered_by': 'timeout',
@@ -3085,6 +3275,9 @@ class PlayerSession:
             while True:
                 if self._is_quiescing() or self._has_priority_input():
                     break
+                reason = self._take_action_interrupt(request)
+                if reason:
+                    return self._wait_interrupted(reason, started, last_resources, last_state, seen_events)
                 rem = sleep_until - time.perf_counter()
                 if rem <= 0:
                     break
@@ -3256,9 +3449,20 @@ class PlayerSession:
                                        or (step.get('op')=='activate_button' and (step.get('result') or {}).get('selection')))
             for step in (result.get('steps') or ())))
         feedback_fn = getattr(self.automatic, 'action_feedback', None) if self.automatic is not None else None
-        if (result.get('reason') in ('context_protection_active','role_protection_active','handoff_protection_active',
+        if op in ('action_chain','wait_until') and result.get('reason') == 'operator_interrupt':
+            try:
+                feedback = self._interrupt_feedback(request, result)
+            except Exception as error:
+                reason = self._refresh_failure(error)
+                result['view_refresh'] = {'status': 'not_ready', 'reason': reason}
+                feedback = {'schema': 'scapi.action-feedback.v1', 'status': 'unavailable',
+                            'reason': reason, 'non_atomic': True}
+        elif (result.get('reason') in ('context_protection_active','role_protection_active','handoff_protection_active',
                                      'host_session_quiescing','readonly_probe_pending','game_window_background')
                 or result.get('interrupted_by') is not None
+                or (op == 'wait_until' and (result.get('status') == 'interrupted' or
+                    self._has_priority_input() or self._is_quiescing() or
+                    getattr(self, '_observation_fault', None) or getattr(self, '_readonly_wait', None)))
                 or str(result.get('reason','')).startswith('game_window_verification_failed:')):
             feedback = {'schema':'scapi.action-feedback.v1','status':'unavailable',
                         'reason':result.get('reason'),'non_atomic':True}
@@ -3270,6 +3474,11 @@ class PlayerSession:
                 feedback = feedback_fn(feedback_request, fb_res)
         else:
             feedback = {'schema':'scapi.action-feedback.v1','status':'unavailable','reason':'not_sampled','non_atomic':True}
+        refresh = result.get('view_refresh')
+        if isinstance(refresh, dict) and isinstance(feedback, dict) and refresh.get('status') == 'fresh':
+            units = self.automatic.feedback_cache.get('observe_view')
+            if units and units.get('result', {}).get('observed_tick_ms') == refresh['observed_tick_ms']:
+                feedback['units'] = dict(units, fresh=True)
         phases['feedback_finished']=time.perf_counter_ns()
         self._timing({'at_utc':datetime.now(timezone.utc).isoformat(),
                        'action_feedback_elapsed_ms':(time.perf_counter()-feedback_started)*1000,
@@ -3658,6 +3867,8 @@ def main(argv=None):
                 session.session_control(value)
             elif isinstance(value,dict) and value.get('type') == 'delivery_ack':
                 session.delivery_ack(value)
+            elif isinstance(value,dict) and value.get('type') == 'interrupt_action':
+                session._answer_interrupt(value)
             else:
                 session.request(value,input_received_ns=received_ns,dequeued_ns=dequeued_ns)
             if session.closed:break

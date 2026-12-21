@@ -31,6 +31,8 @@ export class SessionClient extends EventEmitter {
   get gameBindingRetryAvailable(){return this.current.gameBindingRetryAvailable===true;}
   get store(){return this.current.store;}
   status(){return this.current.status();}
+  get activitySession(){return this.current.scripts?.session;}
+  roleScripts(args){return this.call('roleScripts',args);}
   record(...args){return this.current.record(...args);}
   call(method,...args){
     if(this.closing||this.restarting)throw new Error('session is closing or rebuilding');

@@ -81,6 +81,8 @@ Ordinary conversation stays with Interaction. Say explicitly when to relay a mes
 
 ### 5. Pause, resume or end a session
 
+**Beta 7.** Saving can close the menu and let the battle run before Interaction pauses again. Check the menu and mission timer. See [known issues](../README.md#known-issues) for resume delays and missing script receipts.
+
 | Your goal | What to do |
 |---|---|
 | Pause the game | Send “Open Game Menu and stay paused until I ask you to resume.” Wait for the menu and confirmation. Chat alone does not pause the clock. |
@@ -100,6 +102,12 @@ A timeout or lost connection leaves the outcome uncertain. Check Host and StarCr
 Open **Save management → Refresh saves** to inspect the list and select a context for details. The list shows up to 200 entries. The StarCraft `.sng` holds the game state. The AI context holds information about that game. If a recent automatic context is available, verify the mission and Player ID, choose the matching `.sng` in the target list and click **Bind to selected save**. Confirm only if you want to replace any existing context for that save. **Delete selected context** removes just the AI context. Neither action changes the `.sng`. Use chat to load the game.
 
 ### 7. Inspect learning and review
+
+**Script library.** After connecting to the Host, open Script library next to Save management, even before creating the team. Select a role, then choose previous calls, saved functions, all versions or the current script. Select a record on the left to read its source and origin. Earlier calls are read-only. Coordinates, selections and IDs may be stale. Isolated mode shows only the current session’s library.
+
+**Live role activity.** After the team starts, the right end of each role row shows its activity and elapsed time. Click it to inspect a read-only snapshot of a public script, its recorded results, previous calls or saved versions. Refresh for the latest state. A yielded script may still be pending. A completed script does not prove a game command succeeded. Reasoning appears only with an explicit signal. The viewer never asks a role to respond.
+
+Operator and Tactics may use background scripts and choose their own wake conditions. Messages between the roles interrupt their waits. Operator can stop a chain before its next step. All scripts share the current camera, selection and ordinary action limits.
 
 - **Communication log** shows messages between roles. Newest messages appear first. The first page updates automatically while you stay at the top with no text selected. If you are reading older entries, a notice lets you refresh to return to the latest messages. Each page holds up to 32 entries. A long message can continue on the next page. The log resets for a new mission.
 - **Learning** shows learned game objects. Click **Refresh learned objects** and select an item for details. A stable single selection for two continuous seconds lets the AI learn available facts about a unit or building.
@@ -202,6 +210,8 @@ Open **Save management → Refresh saves** to inspect the list and select a cont
 
 ### 5. 暂停、继续和结束会话
 
+**Beta 7 提醒。** 存档后菜单可能关闭，战斗会持续到交流组再次暂停。请核对菜单和任务倒计时。继续游戏的延迟和脚本回执缺失见[已知问题](../README.md#known-issues-zh-hans)。
+
 | 想做什么 | 如何操作 |
 |---|---|
 | 暂停游戏 | 发送“打开 Game Menu 暂停，等我说继续”。等菜单出现并收到确认。普通聊天期间游戏仍会运行。 |
@@ -221,6 +231,12 @@ Open **Save management → Refresh saves** to inspect the list and select a cont
 在**存档管理 → 刷新存档列表**中选择一条上下文查看详情。列表最多显示 200 条。游戏进度保存在星际的 `.sng` 文件里。AI 上下文记录与这局游戏有关的信息。如果有最近结束对局的自动上下文，先核对关卡和 Player ID，在目标列表选中对应的 `.sng`，点**绑定到所选存档**。确认绑定会覆盖目标已有的上下文。**删除选中上下文**只删除 AI 上下文。两种操作都不会修改 `.sng`。要真正读档，请在交流页下令。
 
 ### 7. 查看学习资料和复盘进度
+
+**脚本库。** 连接主机后即可打开「存档管理」旁的「脚本库」，无需先创建角色。选择交流、战术或操作，再选择调用历史、已保存函数、所有版本或当前脚本。点左侧记录查看原文和来源。历史调用仅供查阅，旧坐标、选区与编号可能已经失效。隔离模式只显示当前会话的独立库。
+
+**查看角色正在做什么。** 创建角色后，每行最右侧显示当前活动和持续时间。点击可查看当前公开脚本、回执、调用历史、已保存函数和版本。窗口只读，点击刷新可查看新状态。已让出的脚本可能仍在等待结果，脚本完成也不代表游戏命令成功。只有收到明确的推理状态信号时才显示推理中。查看时不会让角色额外回答。
+
+操作组和战术组可在后台使用脚本，自主选择哪些战况能唤醒自己。两组之间的来信会打断等待。操作组可在下一步提交前中断动作链。所有脚本共用当前镜头、选区和操作间隔。
 
 - **交流记录**显示角色之间的消息。最新消息在上方。停留在首页顶部且未选中文字时会自动更新。浏览旧消息时会提示有更新，点刷新即可回到最新消息。每页最多 32 条，超长消息可以翻页接着看。开始新关时重置。
 - **学习资料**显示已学习的游戏对象。点**刷新已学习对象**，再选中一项查看详情。持续单选一个单位或建筑并保持面板稳定两秒，AI 就能学习可获取的资料。
@@ -323,6 +339,8 @@ Open **Save management → Refresh saves** to inspect the list and select a cont
 
 ### 5. 暫停、繼續和結束工作階段
 
+**Beta 7 提醒。** 存檔後選單可能關閉，戰鬥會持續到交流組再次暫停。請核對選單和任務倒數。繼續遊戲的延遲和腳本回執缺失請見[已知問題](../README.md#known-issues-zh-hant)。
+
 | 想做什麼 | 如何操作 |
 |---|---|
 | 暫停遊戲 | 傳送「打開 Game Menu 暫停，等我說繼續」。等選單出現並收到確認。普通聊天期間遊戲仍會執行。 |
@@ -342,6 +360,12 @@ Open **Save management → Refresh saves** to inspect the list and select a cont
 在**存檔管理 → 刷新存檔列表**中選擇一條上下文查看詳情。清單最多顯示 200 筆。遊戲進度儲存在《星海爭霸》的 `.sng` 檔案裡。AI 上下文記錄與這局遊戲有關的資訊。如果有最近結束對局的自動上下文，先核對關卡和 Player ID，在目標列表選中對應的 `.sng`，按**綁定到所選存檔**。確認綁定會覆蓋目標已有的上下文。**刪除選中上下文**只刪除 AI 上下文。兩種操作都不會修改 `.sng`。要真正讀檔，請在交流分頁下令。
 
 ### 7. 查看學習資料和復盤進度
+
+**腳本庫。** 連線至主機後即可開啟「存檔管理」旁的「腳本庫」，無需先建立角色。選擇交流、戰術或操作，再選擇呼叫歷史、已儲存函式、所有版本或目前腳本。點選左側記錄查看原文和來源。歷史呼叫僅供查閱，舊座標、選取範圍及編號可能已失效。隔離模式只顯示本次工作階段的獨立庫。
+
+**查看角色正在做什麼。** 建立角色後，每行最右側顯示目前活動和持續時間。點選可查看目前公開指令碼、回執、呼叫歷史、已儲存函式和版本。視窗唯讀，重新整理可查看新狀態。已讓出的指令碼可能仍在等待結果，執行完成也不代表遊戲命令成功。只有收到明確的推理狀態訊號時才顯示推理中。查看時不會讓角色額外回答。
+
+操作組和戰術組可在背景使用指令碼，自主選擇哪些戰況能喚醒自己。兩組之間的來訊會中斷等待。操作組可在下一步提交前中斷動作鏈。所有指令碼共用目前鏡頭、選取範圍和操作間隔。
 
 - **交流記錄**顯示角色之間的訊息。最新訊息在上方。停留在首頁頂端且未選取文字時會自動更新。瀏覽舊訊息時會提示有更新，按重新整理即可回到最新訊息。每頁最多 32 條，超長訊息可翻頁繼續閱讀。開始新關時重設。
 - **學習資料**顯示已學習的遊戲對象。按**刷新已學習對象**，再選中一項查看詳情。持續單選一個單位或建築並保持面板穩定兩秒，AI 就能學習可獲取的資料。

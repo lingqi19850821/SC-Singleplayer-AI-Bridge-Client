@@ -25,7 +25,8 @@ from desktop_widgets import (ChoiceBox, DesktopSettingsDialog, DraftEditor, QLab
                              TabWidget, localize_placeholder, retranslate_children)
 from preferences import load_preferences, preferences_path, resource_root, save_preferences
 from history_settings import HistorySettingsDialog
-from ui_text import localize, localize_review, set_language, translate
+from role_activity import RoleActivityButton, ScriptLibraryPage
+from ui_text import localize, localize_outcome_notice, localize_review, set_language, translate
 
 
 def activate_exact_game(target):
@@ -191,7 +192,8 @@ class JsonBackend(QObject):
                 self.event.emit(message)
             else:
                 op, callback = self.pending.pop(str(message.get("id")), ("unknown", None))
-                if message.get("ok") is not True:
+                # Script failures have their own localized, payload-free notice.
+                if message.get("ok") is not True and op != "role_scripts":
                     self.error.emit(f"{op}: {message.get('error', 'request failed')}")
                 if callback:
                     callback(message)
@@ -221,6 +223,8 @@ class MainWindow(QMainWindow):
         self.options = options
         self.connection_settings = None
         self._history_dialog = None
+        self._activity_session = None
+        self._activity_episode = None
         self.preferences_path = Path(getattr(options, "preferences_path", "") or preferences_path())
         self.preferences = load_preferences(self.preferences_path)
         set_language(self.preferences.language)
@@ -359,7 +363,7 @@ class MainWindow(QMainWindow):
             box.setPalette(palette)
             self.context_boxes[role] = box
             row.addWidget(box)
-            status = QLabel("未创建")
+            status = RoleActivityButton(self, role, label)
             row.addWidget(status)
             self.role_widgets[role] = (model, effort, status)
             model.currentIndexChanged.connect(lambda index, r=role: self.populate_efforts(r))
@@ -403,6 +407,9 @@ class MainWindow(QMainWindow):
         self._build_learning()
         self._build_experience()
         self._build_save_contexts()
+        self.script_library = ScriptLibraryPage(self)
+        self.tabs.addTab(self.script_library, "脚本库")
+        self.tabs.currentChanged.connect(self.script_library.sync)
         self.diagnostics = QPlainTextEdit()
         self.diagnostics.setReadOnly(True)
         self.diagnostics.setMaximumBlockCount(2000)
@@ -449,6 +456,7 @@ class MainWindow(QMainWindow):
         self.draft.setFont(chat_font)
         self.draft.send_mode = self.preferences.send_mode
         retranslate_children(self)
+        self.script_library.retranslate()
         self.communication_details.setText(translate("显示详细信息"))
         self._redisplay_communication()
         for role in ROLES:
@@ -613,6 +621,9 @@ class MainWindow(QMainWindow):
         self.initialized = response.get("ok") is True
         if self.initialized:
             result = response.get("result") or {}
+            activity = result.get("role_activity")
+            identity = activity.get("session_id") if isinstance(activity, dict) else None
+            self._activity_session = identity if isinstance(identity, str) and identity else None
             capability = result.get("communication_log")
             self.communication_live = isinstance(capability, dict) and capability.get("newest_first") is True
             self.communication_id = capability.get("communication_id") if self.communication_live else None
@@ -646,6 +657,7 @@ class MainWindow(QMainWindow):
         self.initialize()
 
     def _reset_session_state(self):
+        self._clear_activity(reset_session=True)
         self._clear_provider_retries()
         self._provider_retry_finished.clear()
         self._session_generation += 1
@@ -977,13 +989,22 @@ class MainWindow(QMainWindow):
             self._computer_use_status(roles)
             self.roles_started = True
             for role, (_, _, status) in self.role_widgets.items():
-                status.setText("已创建")
+                status.created()
                 if self.context_boxes[role].isChecked():
                     state = roles.get(role) if isinstance(roles, dict) else None
                     context = state.get("context") if isinstance(state, dict) else None
                     self.context_receipts.setdefault(role, context if isinstance(context, dict) else {"status": "pending"})
                     self._render_context(role)
+        else:
+            self._clear_activity()
         self.update_controls()
+
+    def _clear_activity(self, *, reset_session=False):
+        self.script_library.invalidate()
+        if reset_session:
+            self._activity_session = self._activity_episode = None
+        for _, _, status in self.role_widgets.values():
+            status.clear_activity(reset_session=reset_session)
 
     def send(self):
         if not self.send_button.isEnabled():
@@ -999,6 +1020,7 @@ class MainWindow(QMainWindow):
         self.request("send", {"text": text}, received)
 
     def stop(self):
+        self._clear_activity(reset_session=True)
         self._clear_victory()
         self._clear_provider_retries()
         self._invalidate_loads()
@@ -1182,6 +1204,7 @@ class MainWindow(QMainWindow):
             self.isolated_scope_checkbox.blockSignals(False)
             return
         self._knowledge_mode_pending = True
+        self._clear_activity()
         self.update_controls()
         def received(response):
             self._knowledge_mode_pending = False
@@ -1396,6 +1419,7 @@ class MainWindow(QMainWindow):
         self.model_locked = state["locked"]
         # An ended session must be replaced, never silently resumed from old UI state.
         if self.model_lock_phase in {"stopped", "closed", "ended", "terminal"}:
+            self._clear_activity(reset_session=True)
             self.session_terminal = True
             self.game_label.setText("本次会话已结束，请重新启动客户端建立新会话")
         if self.transport_failed:
@@ -2614,6 +2638,12 @@ class MainWindow(QMainWindow):
             if kind == "diagnostic":
                 self.diagnostic(pretty(event))
             return
+        if kind == "role_activity":
+            if (isinstance(role, str) and role in ROLES and self._read_ready()
+                    and self._activity_session and event.get("session_id") == self._activity_session
+                    and (self.roles_started or self.roles_pending) and not self._knowledge_mode_pending):
+                self.role_widgets[role][2].receive(event)
+            return
         if kind == "model_overloaded":
             if (isinstance(role, str) and role in ROLES
                     and not (self.session_terminal or self._stop_pending or self._closing)):
@@ -2643,6 +2673,7 @@ class MainWindow(QMainWindow):
             return
         self._accept_model_lock(event.get("model_lock"))
         if kind == "remote_disconnected":
+            self._clear_activity(reset_session=True)
             self._clear_victory()
             self._clear_provider_retries()
             self.game_target = None
@@ -2682,6 +2713,8 @@ class MainWindow(QMainWindow):
                     "experience_finalize_error", "experience_finalize_completed",
                 ):
                     body = localize_review(body, event.get("review_parts"))
+                elif role == "interaction" and event.get("source") == "session_supervisor":
+                    body = localize_outcome_notice(body)
                 self._show_reply(role, body, from_model="source" not in event)
         elif kind == "account":
             account = event.get("account", event.get("result", event))
@@ -2694,6 +2727,15 @@ class MainWindow(QMainWindow):
         elif kind == "status":
             event_phase = event.get("phase")
             session_state = event.get("session") if isinstance(event.get("session"), dict) else {}
+            episode = session_state.get("episode_id")
+            if event_phase in {"stopping", "cleanup_unconfirmed", "stopped", "closed", "ended"}:
+                self._clear_activity(reset_session=True)
+            elif event_phase == "session_phase_updated" and isinstance(episode, str) and episode:
+                if episode != self._activity_episode:
+                    self._clear_activity()
+                    self._activity_episode = episode
+            elif event_phase == "knowledge_mode_updated":
+                self._clear_activity()
             if "session" in event or event_phase == "session_phase_updated":
                 identity = self._victory_key(session_state)
                 if event_phase == "session_phase_updated":
@@ -2747,7 +2789,7 @@ class MainWindow(QMainWindow):
             if role in self.role_widgets and not self.session_terminal:
                 phase = event.get("phase", event.get("status", ""))
                 mode = event.get("operator_mode", event.get("mode"))
-                self.role_widgets[role][2].setText(" · ".join(str(value) for value in (phase, mode) if value))
+                self.role_widgets[role][2].role_status(phase, mode)
             self.diagnostic(pretty(event))
         elif kind in ("route_notice", "communication_changed"):
             if self.communication_live == (kind == "communication_changed"):
@@ -2994,6 +3036,8 @@ class MainWindow(QMainWindow):
     def update_controls(self, *_):
         if not hasattr(self, "experience_next"):
             return
+        if hasattr(self, "script_library"):
+            self.script_library.sync()
         if self._history_dialog is not None:
             self._history_dialog.update_connection()
         ready = (self.initialized and not self._closing and not self.transport_failed and not self.session_terminal
@@ -3030,7 +3074,9 @@ class MainWindow(QMainWindow):
         valid = all(item["model"] and item["effort"] for item in self.selections().values())
         self.create_button.setEnabled(can_select and self.logged_in and valid and not self.roles_started
                                       and not self.roles_pending)
-        for role, (model, effort, _) in self.role_widgets.items():
+        for role, (model, effort, status) in self.role_widgets.items():
+            status.allow_view(ready and bool(self._activity_session) and self.roles_started
+                              and not self._knowledge_mode_pending)
             model.setEnabled(can_select)
             effort.setEnabled(can_select and bool(model.currentData()))
             self.context_boxes[role].setEnabled(can_select and bool(self.context_ranges.get(role)))
@@ -3082,6 +3128,7 @@ class MainWindow(QMainWindow):
             and self._selected_auto_save_target() is not None)
 
     def closeEvent(self, event: QCloseEvent):
+        self._clear_activity()
         self._retire_approvals()
         self._retire_auth("登录窗口正在关闭")
         self.cancel_voice()
@@ -3105,6 +3152,7 @@ class MainWindow(QMainWindow):
         self.update_controls()
 
     def _backend_exited(self):
+        self._clear_activity(reset_session=True)
         self._clear_victory()
         self._clear_provider_retries()
         self.game_target = None

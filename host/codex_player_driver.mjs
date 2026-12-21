@@ -111,7 +111,7 @@ export class AppServerRpc extends EventEmitter {
   respond(id,result) {this.send({id,result});}
   async initialize() {
     const result=await this.request('initialize',{
-      clientInfo:{name:'scapi',title:'SCAPI Beta',version:'0.1.0-beta.6'},
+      clientInfo:{name:'scapi',title:'SCAPI Beta',version:'0.1.0-beta.7'},
       capabilities:{experimentalApi:true,explicitGatewayOauth:true,mcpServerOpenaiFormElicitation:true}});
     this.notify('initialized');return result;
   }
@@ -127,9 +127,9 @@ export const ACTIONS=Object.freeze([
 
 // Keep the Operator tool and the worker's direct JSONL entry consistent.
 // Only test for text, never evaluate the player's decision or rewrite the log.
-function operatorActionError({op,args,purpose}){
-  if(op!=='wait_until'&&op!=='finish')return null;
-  if(op==='wait_until'&&args?.wake_on_threat===false)return 'threat_wake_required';
+function operatorActionError(action){
+  const {op,purpose}=action;
+  if(op!=='finish'&&(op!=='wait_until'||!Object.hasOwn(action,'purpose')))return null;
   const text=typeof purpose==='string'?purpose.replace(/\\(?:[rntfv]|u[0-9a-f]{4}|x[0-9a-f]{2})|[\u115f\u1160\u3164\uffa0]/gi,''):'';
   if(!/[\p{L}\p{N}]/u.test(text))return op==='wait_until'?'wait_purpose_required':'finish_purpose_required';
   return null;
@@ -138,8 +138,8 @@ function operatorActionError({op,args,purpose}){
 export const ACTION_TOOL={type:'function',name:'scapi_action',
   description:'Submit one game action or authored experience. Game information and learning arrive automatically. If operation usage is unknown, look up its authoritative syntax with scapi_reference; known usage needs no lookup.',
   inputSchema:{type:'object',properties:{op:{type:'string',enum:ACTIONS},
-    args:{type:'object',description:'For wait_until, omit wake_on_threat or use true. Setting false is always rejected, even for expected attacks.'},
-    purpose:{type:'string',description:'Required for wait_until and finish. Briefly explain the need for this delay or for ending the session. Recorded for review.'},
+    args:{type:'object',description:'For wait_until, wake_on_threat defaults to false. Choose true or name event_kinds to wake on events. Messages from Tactics interrupt either way. Automatic reports stay active.'},
+    purpose:{type:'string',description:'Optional for wait_until and other actions. Required only for finish. Supplied text is recorded for review.'},
     compact_feedback:{type:'boolean',description:'Share identical ticket fields in button_base and use one ASCII placement grid.'},
     placement_image:{type:'boolean',description:'Attach a PNG alongside the JSON placement grid.'}},required:['op'],additionalProperties:false}};
 
@@ -745,6 +745,11 @@ export class CodexPlayerDriver extends EventEmitter {
           status:'rejected',reason,command_sent:false})}]});return;
       }
       this.actionBusy=true;
+      const op=p.arguments?.op;
+      const interruptible=['action_chain','wait_until'].includes(op)?
+        {id:randomUUID(),op,turnId:p.turnId,controller:new AbortController()}:null;
+      this.interruptible=interruptible;
+      if(op==='wait_until')this.onWaitStart?.(interruptible);
       this.actionTail=this.actionTail.then(async()=>{
         if(this.failed){
           this.recordAction(message,null,{status:'rejected',reason:'session_closing'});
@@ -791,7 +796,7 @@ export class CodexPlayerDriver extends EventEmitter {
           this.activeToolCall={callId:message.id??null,tool:p.tool};
           if(!isPassiveWait)this.lastActionDispatch=performance.now();
           const {placement_image, compact_feedback, ...action} = p.arguments;
-          response=await transport.request(action);
+          response=await transport.request(action,{signal:interruptible?.controller.signal});
           if(p.arguments?.op==='action_chain')this.lastActionDispatch=performance.now();
         } catch(error) {
           if(retired()){
@@ -823,7 +828,10 @@ export class CodexPlayerDriver extends EventEmitter {
         // A game result belongs to the pending tool call, not another user turn.
         this.replyAction(message,actionToolResult(response, true, p.arguments.placement_image === true,
           p.arguments.compact_feedback===true));
-      }).catch(error=>{if(!retired())this.fail(error);}).finally(()=>{this.activeToolCall=null;this.actionBusy=false;});
+      }).catch(error=>{if(!retired())this.fail(error);}).finally(()=>{
+        if(this.interruptible===interruptible)this.interruptible=null;
+        this.activeToolCall=null;this.actionBusy=false;
+      });
     } else if(message.id!==undefined) {
       // This driver does not execute unrelated server requests or autoapprove them.
       this.rpc.send({id:message.id,error:{code:-32601,message:'Unsupported host operation'}});
@@ -957,6 +965,7 @@ export class CodexPlayerDriver extends EventEmitter {
         supersededCurrentRecords:filtered.superseded.length,omitted_records:filtered.omittedRecords};
       const acceptedReceipt={key:JSON.stringify(ids),turnId:receipt.turnId??receipt.turn?.id,...inputMetrics};
       if(ids.length)this.lastReceipt=acceptedReceipt;
+      this.onAcceptedInput?.(modelText);
       this.emit('delivered',{delivery_ids:ids,turnId:receipt.turnId??receipt.turn?.id,...inputMetrics});
       return acceptedReceipt;
     });

@@ -48,7 +48,7 @@ async function setup(t,initial=[resources(100)]){
   const wait=(extra={},who='tactics',turnId='turn',callId)=>{
     const id=++serial;
     client.receive({id,method:'item/tool/call',params:{threadId:who,turnId,callId:callId??String(id),
-      tool:'scapi_wait_for_update',arguments:{purpose:'等援军',after_input:input(),...extra}}});
+      tool:'scapi_wait_for_update',arguments:{after_input:input(),...extra}}});
     return id;
   };
   const result=async id=>{await settle();assert.ok(replies.has(id),'expected a wait receipt');return replies.get(id);};
@@ -56,15 +56,15 @@ async function setup(t,initial=[resources(100)]){
   return {client,role,logs,operator,replies,send,deliver,settle,batches,input,wait,result,requests};
 }
 
-test('only Tactics can wait and only for the latest accepted playing input',async t=>{
+test('only Tactics can register a wait in a current playing turn',async t=>{
   const f=await setup(t);
   assert.ok(Number.isSafeInteger(f.input()));
   for(const who of ['operator','interaction']){
     assert.equal((await f.result(f.wait({},who))).reason,'role_tool_not_allowed');
   }
-  for(const args of [{after_input:0},{after_input:8},{purpose:'\u2063\n'},{purpose:'\\n'},
+  for(const args of [{after_input:0},{after_input:8},{purpose:null},{purpose:''},{purpose:'\u2063\n'},{purpose:'\\n'},
     {timeout_ms:-1},{minerals_at_least:2.5},{own_count:{name:'Zerg Drone',at_least:1,sector:'other'}},
-    {wake_on_threat:false},{ignore_losses:true},{hidden_enemy:{}}])
+    {wake_on_threat:'false'},{event_kinds:42},{event_kinds:[null]},{ignore_losses:true},{hidden_enemy:{}}])
     assert.equal((await f.result(f.wait(args))).status,'rejected');
   assert.equal((await f.result(f.wait({},'tactics','old'))).status,'rejected');
   f.client.session.phase='handoff_ready';
@@ -74,7 +74,7 @@ test('only Tactics can wait and only for the latest accepted playing input',asyn
 
 test('normal updates are coalesced without blocking the Operator, named resource conditions are OR',async t=>{
   const f=await setup(t);
-  const id=f.wait({minerals_at_least:400,gas_at_least:200});
+  const id=f.wait({purpose:'等援军',minerals_at_least:400,gas_at_least:200});
   assert.equal((await f.result(f.wait())).reason,'tactics_wait_in_progress');
   await f.deliver(15000,[resources(250),replace('knowledge_updates',{entries:[{token:'a',revision:1}]})]);
   await f.deliver(30000,[resources(300)]);
@@ -92,12 +92,13 @@ test('normal updates are coalesced without blocking the Operator, named resource
 
 test('own unit and building losses wake only by new digest counts, never by raw or repeated deaths',async t=>{
   const f=await setup(t,[resources(100),events(loss(1))]);
-  const id=f.wait({minerals_at_least:900});
+  const id=f.wait({minerals_at_least:900,event_kinds:['own_unit_lost']});
+  assert.equal(Object.hasOwn(f.logs.find(row=>row.type==='tactics_wait_started'),'purpose'),false);
   await f.deliver(1800,[events(loss(2))]);
   assert.equal(f.replies.has(id),false);
   await f.deliver(3000,[resources(150)]);
   assert.equal((await f.result(id)).triggered_by,'own_unit_lost');
-  const again=f.wait();
+  const again=f.wait({event_kinds:['own_building_lost']});
   await f.deliver(6000,[events(loss(2),loss(3,'unit','enemy'))]);
   await f.deliver(15000,[resources(155)]);
   await f.deliver(16000,[events(loss(4))],{replayed:true});
@@ -105,7 +106,7 @@ test('own unit and building losses wake only by new digest counts, never by raw 
   assert.equal(f.replies.has(again),false);
   await f.deliver(18000,[events(loss(6,'building'))]);
   assert.equal((await f.result(again)).triggered_by,'own_building_lost');
-  const ongoing=f.wait();
+  const ongoing=f.wait({event_kinds:['own_unit_lost']});
   await f.deliver(21000,[events(loss(7),loss(8))]);
   assert.equal((await f.result(ongoing)).triggered_by,'own_unit_lost');
   assert.equal(f.role.information.states.get('tactics_macro_digest').visible_losses_this_run.own.units,4);
@@ -124,12 +125,12 @@ test('either neighbor wakes Tactics even when another condition is pending',asyn
   }
 });
 
-test('offscreen hit, player request, new objective and critical events always wake; replay cannot',async t=>{
+test('opt-in offscreen hit, objectives and named events wake; replay cannot',async t=>{
   const f=await setup(t);
-  const first=f.wait();
+  const first=f.wait({wake_on_threat:true});
   await f.deliver(100,[events(hit(1))]);
   assert.equal((await f.result(first)).triggered_by,'own_under_attack');
-  const id=f.wait();
+  const id=f.wait({event_kinds:['own_under_attack','objectives']});
   await f.deliver(200,[events(hit(1))]);
   assert.equal(f.replies.has(id),false);
   await f.deliver(300,[replace('objectives',{text:'New objective'})]);
@@ -137,18 +138,20 @@ test('offscreen hit, player request, new objective and critical events always wa
   let seq=10;
   for(const kind of ['nuclear_launch_warning','nuclear_marker_seen','minimap_ping','text',
     'offscreen_non_enemy_contact','upgrade_completed','research_completed']){
-    const ticket=f.wait();
+    const ticket=f.wait({event_kinds:[kind]});
     await f.deliver(400,[events({kind,sequence:seq++})]);
     assert.equal((await f.result(ticket)).triggered_by,kind);
   }
   const pending=f.wait();
   await f.role.deliver([{type:'player_notice',text:'Check the current objective'}]);
-  assert.equal((await f.result(pending)).triggered_by,'player_notice');
+  assert.equal(f.replies.has(pending),false);
+  await f.client.route('operator',{to:'tactics',text:'status'});
+  assert.equal((await f.result(pending)).triggered_by,'role_message');
 });
 
 test('digest threat, own counts, in-sector conditions and enemy cumulative losses use macro fields',async t=>{
   for(const kind of ['own_under_attack','enemy_in_view','offscreen_enemy_contact']){
-    const f=await setup(t),id=f.wait();
+    const f=await setup(t),id=f.wait({wake_on_threat:true});
     await f.deliver(3000,[events({kind,sequence:1})]);
     assert.equal((await f.result(id)).triggered_by,kind);
   }
@@ -204,6 +207,30 @@ test('already queued or unobserved input defeats a late wait including a repeate
   f.client.session.episodeId='new episode';
   assert.equal((await f.result(f.wait())).reason,'tactics_input_changed');
   assert.equal(f.logs.some(r=>r.type==='tactics_wait_started'),false);
+});
+
+test('routine input races no longer defeat waits and unchosen battle events do not cancel them',async t=>{
+  const f=await setup(t),older=f.input();
+  await f.deliver(15000,[resources(105)]);
+  assert.ok(f.input()>older);
+  const id=f.wait({after_input:older,minerals_at_least:400});
+  await f.deliver(18000,[events(hit(1),loss(2),{kind:'enemy_in_view',sequence:3})]);
+  await f.deliver(21000,[events({kind:'nuclear_launch_warning',sequence:4})]);
+  assert.equal(f.replies.has(id),false);
+  await f.deliver(33000,[resources(410)]);
+  assert.equal((await f.result(id)).triggered_by,'minerals_at_least');
+  assert.match(JSON.stringify(f.batches()),/own_under_attack/);
+  assert.match(JSON.stringify(f.batches()),/visible_losses_this_run/);
+});
+
+test('waiting needs no input argument, but a real role message always breaks it',async t=>{
+  const f=await setup(t);
+  f.client.receive({id:600,method:'item/tool/call',params:{threadId:'tactics',turnId:'turn',
+    tool:'scapi_wait_for_update',arguments:{}}});
+  await f.deliver(3000,[events(hit(1))]);
+  assert.equal(f.replies.has(600),false);
+  await f.client.route('operator',{to:'tactics',text:'request guidance'});
+  assert.equal((await f.result(600)).triggered_by,'role_message');
 });
 
 test('timeout flushes held state and duplicate tool calls cannot re-arm',async t=>{
@@ -265,7 +292,7 @@ test('Stop resolves the pending tool without a game call or an unsolicited new t
 });
 
 test('retry coalescing still admits urgent messages and flushes exactly once after sampling ends',async t=>{
-  const f=await setup(t),id=f.wait({minerals_at_least:200});
+  const f=await setup(t),id=f.wait({minerals_at_least:200,event_kinds:['own_under_attack']});
   const retry=phase=>f.client.updateTacticsDigestRetry({role:'tactics',threadId:'tactics',turnId:'turn',requestId:'r1',phase});
   retry('retrying');
   await f.deliver(15000,[resources(200)]);
@@ -292,7 +319,10 @@ test('real thread/start and manual expose the wait contract only to its intended
     assert.deepEqual(request.dynamicTools,roleTools(role));
     assert.equal(request.baseInstructions,rolePrompt(role));
     if(tool){
-      assert.ok(tool.inputSchema.required.includes('after_input'));
+      assert.deepEqual(tool.inputSchema.required,[]);
+      assert.match(tool.inputSchema.properties.purpose.description,/optional/i);
+      assert.match(request.baseInstructions,/including\s+in combat/i);
+      assert.doesNotMatch(request.baseInstructions,/during quiet gameplay|do not wait during combat/i);
       assert.match(request.baseInstructions,/scapi_wait_for_update/);
       assert.match(request.baseInstructions,/visible_losses_this_run/);
       assert.doesNotMatch(request.baseInstructions,/keep other output empty or minimal/);
@@ -300,6 +330,10 @@ test('real thread/start and manual expose the wait contract only to its intended
   }
   const manual=readPlayerReference({mode:'topic',query:'tactics-wait'});
   assert.equal(manual.status,'ok');
+  const text=manual.excerpts.map(e=>e.text).join(' ');
+  assert.match(text,/purpose. is optional/i);
+  assert.match(text,/including in combat/i);
+  assert.doesNotMatch(text,/do not wait through combat/i);
   for(const field of Object.keys(roleTools('tactics').find(tool=>tool.name==='scapi_wait_for_update').inputSchema.properties))
     assert.ok(manual.excerpts.some(e=>e.text.includes(field)),field);
 });
@@ -335,7 +369,7 @@ test('delivery waits for a real steering receipt, interruption wins over late ac
   f.client.rpc.request=async(method,args)=>{
     submitted.resolve();await gate.promise;return saved(method,args);
   };
-  const waiting=f.wait();
+  const waiting=f.wait({event_kinds:['own_unit_lost']});
   await f.send(3000,[events(loss(1))]);
   await submitted.promise;
   assert.equal(f.replies.has(waiting),false);

@@ -5,11 +5,17 @@ const integer=n=>Number.isSafeInteger(n)&&n>0;
 const text=s=>typeof s==='string'&&/[\p{L}\p{N}]/u.test(
   s.replace(/\\(?:[rntfv]|u[0-9a-f]{4}|x[0-9a-f]{2})|[\u115f\u1160\u3164\uffa0]/gi,''));
 const sectors=['NW','N','NE','W','C','E','SW','S','SE'];
+const threats=['own_under_attack','enemy_in_view','offscreen_enemy_contact',
+  'nuclear_launch_warning','nuclear_marker_seen','minimap_ping'];
+const requested=(args,kind)=>args.event_kinds?.includes(kind)||
+  (args.wake_on_threat===true&&threats.includes(kind));
 const positive={type:'integer',minimum:1};
 const name={type:'string',minLength:1};
 const properties={
-  after_input:{...positive,description:'Copy tactics_input from the last message in your latest live input.'},
-  purpose:{...name,description:'Briefly say what you are waiting for.'},
+  after_input:{...positive,description:'Optional tactics_input from this turn. Routine updates do not invalidate it.'},
+  event_kinds:{type:'array',items:name,description:'Optional public events, own_unit_lost, own_building_lost or objectives.'},
+  wake_on_threat:{type:'boolean',description:'Opt in to all public threat triggers for this wait. Defaults to false.'},
+  purpose:{...name,description:'Optional note about this wait.'},
   timeout_ms:positive,minerals_at_least:positive,gas_at_least:positive,
   own_count:{type:'object',properties:{name,at_least:positive,sector:{type:'string',enum:sectors}},
     required:['name','at_least'],additionalProperties:false},
@@ -18,13 +24,16 @@ const properties={
   building_changed:{...name,description:'Known building ID changed or removed. Removal alone does not prove destruction.'},
 };
 export const TACTICS_WAIT_TOOL={type:'function',name:'scapi_wait_for_update',
-  description:'Tactics only, during active play. Wait for another role, an alert, new own losses or any optional condition. Always interruptible. Does not pause the game or Operator. Use the latest tactics_input and a short purpose. See manual topic tactics-wait.',
-  inputSchema:{type:'object',properties,required:['after_input','purpose'],additionalProperties:false}};
+  description:'Tactics only, during active play. Wait for messages or your chosen conditions. Role messages always wake you. Does not pause the game or Operator. See manual topic tactics-wait.',
+  inputSchema:{type:'object',properties,required:[],additionalProperties:false}};
 
 const rejected=reason=>({status:'rejected',reason,automatic_retry:false});
 function invalid(args){
-  if(!text(args.purpose))return 'wait_purpose_required';
-  if(!integer(args.after_input))return 'latest_tactics_input_required';
+  if(Object.hasOwn(args,'purpose')&&!text(args.purpose))return 'wait_purpose_required';
+  if(Object.hasOwn(args,'after_input')&&!integer(args.after_input))return 'latest_tactics_input_required';
+  if(Object.hasOwn(args,'event_kinds')&&(!Array.isArray(args.event_kinds)||!args.event_kinds.every(text)))
+    return 'invalid_wait_condition';
+  if(Object.hasOwn(args,'wake_on_threat')&&typeof args.wake_on_threat!=='boolean')return 'invalid_wait_condition';
   for(const [key,value] of Object.entries(args)){
     if(!Object.hasOwn(properties,key))return 'invalid_wait_condition';
     if(properties[key].type==='integer'&&!integer(value))return 'invalid_wait_condition';
@@ -66,8 +75,8 @@ export class TacticsWait {
       role.phase==='active'&&!role.compaction&&s?.phase==='playing'&&s.actionsAllowed===true&&
       !s.stopped&&host.mode!=='protected'&&!!host.runRef&&!host.roleIncident;
   }
-  // Bind an attempt to the exact batch the role could have read. A fresh
-  // steering receipt is not proof that an older model call saw that batch.
+  // The number is optional. Keep a fence for peer messages and scope changes,
+  // not for every new resource snapshot while a tool call is being generated.
   stamp(messages){
     if(!this.playing()||!messages.length)return null;
     const host=this.role.owner,s=host.session;
@@ -87,7 +96,8 @@ export class TacticsWait {
     const role=this.role,host=role.owner;
     if(!turnId||role.activeTurn!==turnId||!this.playing())return rejected('tactics_wait_not_playing');
     if(this.active)return rejected('tactics_wait_in_progress');
-    if(this.pending||!this.current(this.latest)||args.after_input!==this.latest.id||
+    if(this.pendingPeers||!this.current(this.latest)||
+       (args.after_input!==undefined&&(args.after_input<this.firstValid||args.after_input>this.latest.id))||
        this.latest.turnId!==turnId)return rejected('tactics_input_changed');
     const baseline=role.information.states.get('tactics_macro_digest');
     const met=matches(args,baseline);
@@ -147,7 +157,7 @@ export class TacticsWait {
       if(wait.completed&&periodic)this.finish('woken','building_completed',true);
       return false;
     }
-    if(this.trigger(preview.result))return true;
+    if(this.trigger(preview.result)||this.role.owner.watch?.wantsDigest(preview.result))return true;
     wait.held=true;
     wait.checkedAt=now;
     wait.majorRevision=source.majorEventRevision;
@@ -160,25 +170,31 @@ export class TacticsWait {
     const wait=this.active;
     if(!wait||!digest)return null;
     const own=digest.visible_losses_this_run?.own;
-    if(own?.units>(wait.losses?.units??0))return 'own_unit_lost';
-    if(own?.buildings>(wait.losses?.buildings??0))return 'own_building_lost';
+    if(requested(wait.args,'own_unit_lost')&&own?.units>(wait.losses?.units??0))return 'own_unit_lost';
+    if(requested(wait.args,'own_building_lost')&&own?.buildings>(wait.losses?.buildings??0))return 'own_building_lost';
     const threat=digest.threat_summary?.counts;
-    for(const key of ['own_under_attack','enemy_in_view','offscreen_enemy_contact',
-      'nuclear_launch_warning','nuclear_marker_seen','minimap_ping'])if(threat?.[key]>0)return key;
+    for(const [kind,count] of Object.entries(threat??{}))if(count>0&&requested(wait.args,kind))return kind;
     if(wait.completed)return 'building_completed';
     const id=wait.args.building_changed,delta=digest.building_changes;
     if(id&&(delta?.remove?.includes(id)||delta?.upsert?.some(row=>row.id===id)))return 'building_changed';
     return matches(wait.args,digest);
   }
   accepted(token,turnId,messages){
+    const peer=messages.some(m=>m.type==='role_message');
+    if(token&&(peer||!this.current(this.latest)||this.latest.turnId!==turnId))this.firstValid=token.id;
     this.latest=token?{...token,turnId}:null;
     if(!this.active)return;
-    const records=messages.flatMap(m=>m.records??[]);
+    const records=messages.filter(m=>!m.historical&&!m.replayed)
+      .flatMap(m=>m.records??[]).filter(r=>!r.restored_from_cache);
     const digest=records.find(r=>r.source==='tactics_macro_digest')?.result;
-    const event=records.find(r=>r.source==='events')?.result;
-    const reason=this.trigger(digest)??event?.events?.[0]?.kind??event?.kind??
-      messages.find(m=>m.type!=='information')?.type??records[0]?.source??'input';
-    this.finish('woken',reason,!!digest);
+    if(!this.current(this.active.token)){
+      this.cancel(messages.find(m=>m.type!=='information')?.type??'context_changed');return;
+    }
+    const args=this.active.args;
+    const reason=peer?'role_message':this.trigger(digest)??records.flatMap(r=>
+      r.source==='events'?(r.result?.events??[r.result]).map(e=>e?.kind):[r.source])
+      .find(kind=>kind&&requested(args,kind));
+    if(reason)this.finish('woken',reason,!!digest);
   }
   cancel(reason){
     this.finish('interrupted',reason);

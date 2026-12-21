@@ -1,4 +1,7 @@
 import {EventEmitter} from 'node:events';
+import {ScriptLibrary} from './script_library.mjs';
+import {RoleWatch} from './role_watch.mjs';
+import {RoleActivity} from './role_activity.mjs';
 import {NotebookRetrieval,ragRead} from './rag_client.mjs';
 import {existsSync,readFileSync} from 'node:fs';
 import {mkdir,stat,readdir} from 'node:fs/promises';
@@ -300,7 +303,7 @@ export class SerializedTransport {
   constructor(base,{ticketScope=null}={}){this.base=base;this.ticketScope=ticketScope;this.queue=[];this.busy=false;this.closing=false;}
   get child(){return this.base.child;}
   get exitPromise(){return this.base.exitPromise;}
-  request(request,{guard=null}={}){
+  request(request,{guard=null,signal}={}){
     if(this.closing)return Promise.reject(new Error('game transport closing'));
     if(this.ticketScope&&GAME_ACTIONS.includes(request.op)){
       let stale=false;
@@ -311,14 +314,14 @@ export class SerializedTransport {
       if(stale)return Promise.resolve({result:{...rejected('stale_episode_ticket'),command_sent:false}});
       if(request.args!==undefined)request={...request,args};
     }
-    return new Promise((resolve,reject)=>{this.queue.push({request,resolve,reject,guard,
+    return new Promise((resolve,reject)=>{this.queue.push({request,resolve,reject,guard,signal,
       priority:GAME_ACTIONS.includes(request.op)?0:request.op==='reference_read'?1:2});this.drain();});
   }
   async drain(){
     if(this.busy||this.closing)return;this.busy=true;
     try{while(this.queue.length&&!this.closing){this.queue.sort((a,b)=>a.priority-b.priority);const entry=this.queue.shift();
       try{entry.resolve(entry.guard&&!entry.guard()?{result:rejected('stale_experience_review')}:
-        this.scopeResponse(await this.base.request(entry.request)));}catch(error){entry.reject(error);}}}
+        this.scopeResponse(await this.base.request(entry.request,{signal:entry.signal})));}catch(error){entry.reject(error);}}}
     finally{this.busy=false;}
   }
   control(...args){return this.base.control(...args);}
@@ -366,6 +369,8 @@ export class RoleInput {
     const id=randomUUID(),original=clone(messages),copy=normalizeAttackLocationMessages(original,
       {tacticsImmediate:this.role==='tactics'});
     const wait=this.tacticsWait;
+    const peer=wait&&copy.some(m=>m.type==='role_message');
+    if(peer)wait.pendingPeers=(wait.pendingPeers??0)+1;
     if(wait)wait.pending++;
     const delivery=this.tail.then(async()=>{
       if(guard&&!guard())return {status:'superseded'};
@@ -469,11 +474,12 @@ export class RoleInput {
       const turn_id=receipt.turnId??receipt.turn?.id;
       this.feedbackInput={...scope,turn_id,role_input_id:id};
       wait?.accepted(token,turn_id,inputMessages);
+      this.owner.watch?.observe(this.role,modelText);
       await this.owner.record('input_accepted',{role:this.role,input_id:id,turn_id,
         ...(token?{tactics_input:token.id}:{})});
       return receipt;
     });
-    const task=wait?delivery.finally(()=>{wait.pending--;}):delivery;
+    const task=wait?delivery.finally(()=>{wait.pending--;if(peer)wait.pendingPeers--;}):delivery;
     this.tail=task.catch(error=>{
       if(activeOnly||guard&&!guard())return;
       // A retired role must not escalate its own shutdown into a client fault.
@@ -548,7 +554,7 @@ export class ThreeRoleClient extends EventEmitter {
     stopTimeoutMs=12000,runtimeCloseTimeoutMs=5000,compactionTimeoutMs=45000,tacticsDigestIntervalMs=15000,minEventDigestGapMs=3000,routeAckTimeoutMs=20000,
     createGamePreparation=createNativeGamePreparation,saveContextDir,saveDir=gameExecutable()?resolve(gameExecutable(),'..','save'):null,
     tacticalSaveCooldownMs=300000,
-    saveContextStore=null,sharedExperienceDir=null,sharedKnowledgePath=null,
+    saveContextStore=null,sharedExperienceDir=null,sharedKnowledgePath=null,scriptStateRoot=gameStateRoot(null),
     pythonExecutable=null,offlineExperienceRunner=null,loopbackProxyFactory=null,gamePredecessor=null,
     snapshotGameProcesses=()=>windowsProcessDriver().snapshot()}={}){
     super();this.rpc=rpc;this.store=store;this.connectHost=connectHost;this.root=root;
@@ -561,6 +567,11 @@ export class ThreeRoleClient extends EventEmitter {
     this.pythonExecutable=pythonExecutable||null;
     this.offlineExperienceRunner=offlineExperienceRunner;
     this.offlineExperienceTail=Promise.resolve();
+    this.scripts=new ScriptLibrary(scriptStateRoot,{onFailure:()=>{
+      if(!this.stopped)this.publish('diagnostic',{type:'script_store_unavailable'});
+    }});
+    this.watch=new RoleWatch(this);
+    this.activity=new RoleActivity(this);
     this.notebookEpoch=Object.create(null);
     this.notebookRun=null;
     this.notebooks=new NotebookRetrieval({onDiagnostic:({event,role,scope,count,service,reason})=>{
@@ -834,6 +845,7 @@ export class ThreeRoleClient extends EventEmitter {
         if(type==='session_boundary'){
           const wait=this.roles.tactics?.tacticsWait;
           if(wait?.active&&!wait.current(wait.active.token))wait.cancel('session_changed');
+          this.watch.check();
         }
         const result=await this.record(type,data);
         if(type==='session_boundary'){
@@ -846,6 +858,7 @@ export class ThreeRoleClient extends EventEmitter {
             this.publish('status',{phase:'session_phase_updated',boundary_event:data.event,session:this.session.status()});
           if(faultStatus)
             this.publish('status',{phase:'fault',reason:data.reason,session:this.session.status()});
+          this.activity.episode(this.session?.episodeId);
           if(faultStatus||data.event==='api_handoff_completed')this.refreshInteractionSessionStatus(data);
         }
         return result;},
@@ -1067,6 +1080,8 @@ export class ThreeRoleClient extends EventEmitter {
     const current=()=>!this.stopped&&!this.session.stopped&&this.session.current(token)&&(!guard||guard());
     if(!current())throw new Error('episode_retirement_superseded');
     this.roles.tactics?.tacticsWait?.reset('episode_retired');
+    this.watch.cancel('episode_retired');
+    this.activity.reset();
     const keepMissionContext=reason==='load_save'||reason==='restart_mission';
     if(reason!=='load_save')this.retiredEpisodeNotes=null;
     const retired=this.retiredGameEpisode;
@@ -2054,6 +2069,7 @@ export class ThreeRoleClient extends EventEmitter {
   }
   removeCallsForThread(threadId){
     if(!text(threadId))return;
+    this.watch.check();
     this.loopbackProxy?.finishTurn?.(threadId,null,'aborted');
     this.experienceReviewTurns.delete(threadId);
     this.experienceReviewStarts.delete(threadId);
@@ -2089,6 +2105,7 @@ export class ThreeRoleClient extends EventEmitter {
         ...(role==='interaction'?this.computerUse?.config:{}),model_reasoning_effort:selection.effort,
         // Leave the automatic compaction limit to Codex and the model catalog.
         ...(selection.use_max_context?{model_context_window:selection.contextWindowRange.max}:{})},
+      experimentalRawEvents:true,
       ephemeral:false,approvalPolicy:role==='interaction'&&this.computerUse?'on-request':'never',sandbox:'read-only',
       baseInstructions:rolePrompt(role)+(role==='interaction'&&this.computerUse?'\n'+this.computerUse.instructions:''),
       developerInstructions:'',dynamicTools:roleTools(role)});
@@ -2107,7 +2124,10 @@ export class ThreeRoleClient extends EventEmitter {
       if(params?.threadId&&params.threadId!==started.thread.id)throw new Error('wrong operator RPC thread');
       if(method==='turn/start'||method==='turn/steer')inputScope=feedbackScope(this);
       return this.requestRoleModelInput(method,params);};
-    facade.respond=(id,result)=>this.rpc.respond(id,result);facade.send=value=>this.rpc.send(value);
+    facade.respond=(id,result)=>{
+      this.activity.endTool('operator',started.thread.id,id,result);
+      return this.rpc.respond(id,result);
+    };facade.send=value=>this.rpc.send(value);
     facade.child={stdin:{end(){}}};facade.initialize=async()=>{};
     const driver=new CodexPlayerDriver(facade,{ownsRpc:false,compactModelInput:true,
       tacticalOwnsMenu:()=>{
@@ -2118,6 +2138,8 @@ export class ThreeRoleClient extends EventEmitter {
       },
       connectHost:options=>this.openHost(options),onHostNotice:notice=>this.hostNotice(notice)});
     driver.adoptThread(started,{expectedInstructionSources:[]});
+    driver.onWaitStart=action=>{if(this.operator===driver)this.watch.interruptWait(action);};
+    driver.onAcceptedInput=value=>{if(this.operator===driver)this.watch.observe('operator',value);};
     driver.on('delivered',({turnId,delivery_ids})=>{
       if(this.operator!==driver||this.stopped||this.roles.operator?.threadId!==driver.threadId)return;
       this.roles.operator.feedbackInput={...inputScope,turn_id:turnId,delivery_ids};
@@ -2130,7 +2152,8 @@ export class ThreeRoleClient extends EventEmitter {
     });
     driver.on('diagnostic',event=>{
       if(this.operator!==driver)return;
-      if(event.kind==='public_tool_code'&&['api_feedback','functions.api_feedback'].includes(event.name))return;
+      // Script sources and tool arguments must not be copied to the main event log.
+      if(event.kind==='public_tool_code')return;
       this.record('operator_diagnostic',event).catch(error=>this.fatal(error));
       if(event.kind==='host_exit')this.handleWorkerExit();
       if(event.kind==='action_resolution'){
@@ -2197,6 +2220,7 @@ export class ThreeRoleClient extends EventEmitter {
     }
   }
   async recordRoleBinding(role,started){
+    this.activity.bind(role,started.thread.id);
     const context=contextStatus(this.roles[role]);
     if(context)this.publish('role_context',{role,thread_id:started.thread.id,context});
     await this.record('role_bound',{role,thread_id:started.thread.id,instruction_sources:started.instructionSources,
@@ -2532,9 +2556,14 @@ export class ThreeRoleClient extends EventEmitter {
     if(!['official_standard','isolated_scope'].includes(mode))throw new Error('invalid knowledge mode');
     if(this.modelLock?.locked||this.nativeGamePreparation||this.operator?.transport||this.operator?.transportReady)
       throw new Error('knowledge mode is locked after game preparation starts');
-    if(this.knowledgeMode!==mode)for(const role of ROLES)this.invalidateNotebook(role,true);
+    const changed=this.knowledgeMode!==mode;
+    if(changed){
+      this.scripts.invalidateMode();
+      for(const role of ROLES)this.invalidateNotebook(role,true);
+    }
     this.knowledgeMode=mode;
     this.publish('status',{phase:'knowledge_mode_updated',knowledge_mode:mode});
+    if(changed)this.activity.reset();
     return {status:'ok',knowledge_mode:mode};
   }
   async confirmStart(){
@@ -2695,6 +2724,7 @@ export class ThreeRoleClient extends EventEmitter {
     this.publish('status',{phase:'game_connected',run_ref:this.runRef,roles:this.status(),mode:this.mode});
     return {status:'connected',run_ref:this.runRef,model_lock:{...this.modelLock}};
   }
+  roleScripts(args){return this.activity.inspect(args);}
   communicationLog(args){if(typeof this.store?.communicationPage!=='function')throw new Error('communication log unavailable');
     return this.store.communicationPage(args);}
   hostNotice(notice){
@@ -2808,6 +2838,7 @@ export class ThreeRoleClient extends EventEmitter {
     for(const message of original){const run=message.current_run_ref??message.run_ref;
       if(run&&run!==this.runRef){
         this.roles.tactics?.tacticsWait?.reset('run_changed');
+        this.watch?.cancel('run_changed');
         if(this.runRef){this.observed.clear();this.plans.clear();this.knownFullyKnown.clear();}
         this.durableCatalog=null;this.durableCatalogByToken=new Map();this.learningSeenTokens=new Set();
         this.learningLegacyRows=new Map();this.learningTypeNames=new Map();this.runRef=run;
@@ -3979,6 +4010,7 @@ export class ThreeRoleClient extends EventEmitter {
       deliver=this.deliverRole(args.to,[message],{guard:()=>!this.stopped&&epoch===this.routeEpoch&&
         !(this.compactionPendingRoutes.has(id)&&this.roles[args.to]?.phase==='unavailable')});
       if(!deliver||typeof deliver.then!=='function')throw new Error('route delivery receipt unavailable');
+      this.watch.peer(message);
     }
     catch(error){
       if(directLoad)deliver=Promise.reject(error);
@@ -4036,6 +4068,7 @@ export class ThreeRoleClient extends EventEmitter {
     return {status:'accepted',operator_mode:this.mode};
   }
   publishStatus(role,phase,extra={}){
+    this.activity.refresh(role);
     const status={role,phase,run_ref:this.runRef??'not-connected',goal_version:this.goalVersion,
       action_seq:this.actionSeq,operator_mode:this.mode,...extra};
     this.publish('status',status);this.record('role_status',status).catch(error=>this.fatal(error));
@@ -4097,6 +4130,7 @@ export class ThreeRoleClient extends EventEmitter {
     const state=this.roles[role];
     if(this.stopped||state?.phase==='unavailable')return;
     this.roles.tactics?.tacticsWait?.cancel(role+'_unavailable');
+    this.watch.cancel('role_unavailable');
     if(state)state.phase='unavailable';
     for(const review of this.experienceFinalizes.values()){
       if(review.roles[role]?.thread_id===threadId)
@@ -4135,6 +4169,13 @@ export class ThreeRoleClient extends EventEmitter {
     const role=this.bindings.get(p.threadId);
     if(!role){if(message.id!==undefined)this.rpc.respond(message.id,toolResult(rejected('unbound_request')));return;}
     const state=this.roles[role];
+    if(message.method==='turn/started'&&!this.stopped)this.scripts.beginTurn(this,role,p.turn?.id);
+    if(!this.stopped)this.activity.observe(role,message);
+    if(message.method==='rawResponseItem/completed'){
+      if(!this.stopped)this.activity.capture(role,p,this.scripts.capture(this,role,p));
+      return;
+    }
+    if(message.method==='rawResponse/completed')return;
     // One turn can contain many model requests. Queued player/role input does
     // not end a wait. Only new output from that turn can re-arm its notice.
     if(state?.overloadNoticeTurn && state.overloadNoticeTurn===p.turnId &&
@@ -4142,6 +4183,10 @@ export class ThreeRoleClient extends EventEmitter {
       delete state.overloadNoticeTurn;
     if(message.method==='item/tool/call'){this.handleTool(role,message);return;}
     if(this.stopped)return;
+    if(message.method==='turn/completed'&&p.turn?.id===(role==='operator'?this.operator:state)?.activeTurn)
+      this.watch.cancel('turn_ended',role);
+    if((message.method==='item/started'||message.method==='item/completed')&&p.item?.type==='userMessage')
+      this.watch.presented(role,p.item);
     if(message.method==='error'&&p.willRetry===true&&p.error?.codexErrorInfo==='serverOverloaded'&&
       state?.threadId===p.threadId&&!state.retired&&!state.failed&&
       state.phase!=='unavailable'&&state.phase!=='stopped'&&text(p.turnId)&&
@@ -4208,7 +4253,8 @@ export class ThreeRoleClient extends EventEmitter {
     }
     if(message.method==='item/started'&&p.item?.type==='contextCompaction'){
       const accepted=role==='operator'?newOperatorCompaction:state.beginCompaction(p.item.id,p.turnId);
-      if(accepted){this.invalidateNotebook(role);if(role==='operator')state.phase='compacting';
+      if(accepted){this.watch.cancel('compaction',role);
+        this.invalidateNotebook(role);if(role==='operator')state.phase='compacting';
         if(this.session)this.session.rolePreparing(role).catch(error=>this.session.fault(error.message));
         if(role==='tactics'){this.mode='autonomous';this.plans.clear();}
         this.publishStatus(role,'compacting');
@@ -4250,6 +4296,7 @@ export class ThreeRoleClient extends EventEmitter {
     }
   }
   respondTool(id,result){
+    this.activity.endTool(null,null,id,result);
     try{return this.rpc.respond(id,result);}catch(error){if(!this.stopped)this.fatal(error);}
   }
   createApiFeedbackWorker(path){
@@ -4297,6 +4344,16 @@ export class ThreeRoleClient extends EventEmitter {
     const p=message.params,args=p.arguments;
     if(this.stopped||p.namespace!=null&&p.namespace!=='')return this.respondTool(message.id,toolResult(rejected('client_stopped_or_wrong_namespace')));
     const key=p.threadId+':'+(p.callId??message.id);
+    if(p.tool==='scapi_script'){
+      // Private storage uses its own worker and durable save IDs. Neither the
+      // game action queue nor the shared call cache should hold source text.
+      if(!roleTools(role).some(tool=>tool.name===p.tool))
+        return this.respondTool(message.id,toolResult(rejected('role_tool_not_allowed')));
+      this.scripts.request(this,role,p,String(p.callId??message.id)).then(
+        result=>this.respondTool(message.id,toolResult(result)),
+        ()=>this.respondTool(message.id,toolResult({status:'unavailable',reason:'script_store_unavailable'})));
+      return;
+    }
     if(p.tool==='api_feedback'){
       // Never evict an action's duplicate guard or wait on another tool's
       // receipt. These synchronous receipts contain no feedback text.
@@ -4315,26 +4372,30 @@ export class ThreeRoleClient extends EventEmitter {
       return;
     }
     if(this.calls.has(key)){const previous=this.calls.get(key);if(previous.id!==message.id)previous.task.then(result=>this.respondTool(message.id,result));return;}
-    if(!roleTools(role).some(tool=>tool.name===p.tool))return this.rpc.respond(message.id,toolResult(rejected('role_tool_not_allowed')));
+    if(!roleTools(role).some(tool=>tool.name===p.tool))return this.respondTool(message.id,toolResult(rejected('role_tool_not_allowed')));
     if(role==='operator'&&['scapi_action','scapi_reference','scapi_context_ready'].includes(p.tool)){
       if(p.tool==='scapi_action'&&(this.mode==='protected'||this.session&&!this.session.actionsAllowed))
-        return this.rpc.respond(message.id,toolResult(rejected('session_gameplay_not_released')));
+        return this.respondTool(message.id,toolResult(rejected('session_gameplay_not_released')));
       if(p.tool==='scapi_context_ready'&&this.roleIncident)
-        return this.rpc.respond(message.id,toolResult(rejected('role_fault_protection_not_recovered')));
-      if(p.tool==='scapi_action'&&!GAME_ACTIONS.includes(args?.op))return this.rpc.respond(message.id,toolResult(rejected('not_a_game_action')));
+        return this.respondTool(message.id,toolResult(rejected('role_fault_protection_not_recovered')));
+      if(p.tool==='scapi_action'&&!GAME_ACTIONS.includes(args?.op))return this.respondTool(message.id,toolResult(rejected('not_a_game_action')));
       if(p.tool==='scapi_action'&&this.operator.transport&&!this.gameConfigurationReady)
-        return this.rpc.respond(message.id,toolResult(rejected('play_configuration_not_confirmed')));
+        return this.respondTool(message.id,toolResult(rejected('play_configuration_not_confirmed')));
       if(!this.operator.transport&&(p.tool==='scapi_action'||p.tool==='scapi_reference'&&args?.source&&args.source!=='manual'))
-        return this.rpc.respond(message.id,toolResult({status:'unavailable',reason:'game_not_connected'}));
+        return this.respondTool(message.id,toolResult({status:'unavailable',reason:'game_not_connected'}));
       this.trackCall(key,{id:message.id,task:Promise.resolve(toolResult(rejected('duplicate_operator_tool_no_replay')))});
       this.operatorRpc.emit('message',message);return;
     }
     const task=(async()=>{
       if(!args||typeof args!=='object'||Array.isArray(args))return toolResult(rejected('invalid_arguments'));
       let result;
-      if(p.tool==='scapi_wait_for_update'){
+      if(p.tool==='scapi_watch')result=await this.watch.begin(role,args,p.turnId);
+      else if(p.tool==='scapi_action_control')result=this.watch.control(args,p.turnId);
+      else if(p.tool==='scapi_wait_for_update'){
         const wait=this.roles.tactics?.tacticsWait;
-        result=wait&&wait.role.threadId===p.threadId?
+        const peer=wait?.role.activeTurn===p.turnId&&this.watch.consume(role);
+        result=peer?{status:'woken',triggered_by:'role_message',message_id:peer,elapsed_ms:0}:
+          wait&&wait.role.threadId===p.threadId?
           await wait.begin(args,p.turnId,p.callId??message.id):rejected('tactics_wait_unavailable');
       }else if(p.tool==='scapi_send')result=await this.route(role,args);
       else if(p.tool==='scapi_session_ready')result=this.session?await this.session.ready(role,args):rejected('session_supervisor_unavailable');
@@ -4498,6 +4559,10 @@ export class ThreeRoleClient extends EventEmitter {
       }))?'abnormal':'normal';
     // Close the action gate synchronously, before persistence or model RPC waits.
     this.stopped=true;this.retiredEpisodeNotes=null;
+    this.watch.cancel('stop');
+    this.activity.stop();
+    // Close admission now. Do not wait on optional disk I/O before revoking gameplay.
+    this.scripts.close();
     this.roles.tactics?.tacticsWait?.reset('stop');
     // Best effort only. Close admission synchronously, never await the writer.
     try{this.apiFeedbackWriter?.postMessage(null);}catch{}
@@ -4782,6 +4847,7 @@ export class ThreeRoleClient extends EventEmitter {
   async finishClose(){
     let error;try{await this.stop('client_closed');}catch(value){error=value;}
     try{await this.shutdownRuntime();}catch(value){error??=value;}
+    await this.scripts.close();
     await this.store?.close();if(error)throw error;return {status:'closed',native_cleanup_verified:nativeCleanupConfirmed(this.nativeCleanupExit)};
   }
 }

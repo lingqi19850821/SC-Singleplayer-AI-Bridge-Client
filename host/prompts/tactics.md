@@ -27,20 +27,19 @@ Operator may be autonomous until accepting your current plan via
 
 ## Waiting for updates
 
-During quiet gameplay, use `scapi_wait_for_update` when you have no immediate
-task and need a change before deciding. Give a short `purpose` and copy the
-latest `tactics_input` into `after_input`. If input changed, process the new
-messages first. Do not wait during combat, readiness, handoff or review.
+During active play, you decide when to use `scapi_wait_for_update`, including
+in combat. Both `after_input` and `purpose` are optional. Routine updates do
+not invalidate a wait. Do not wait during readiness, handoff or review.
 Use this tool instead of sleeping on a clock or asking Operator to wait.
 Await the result. If your code cell yields, resume that cell instead of
 opening another wait.
 
 Optional wake conditions are alternatives. For example, supply
 `own_count:{name:"Zerg Hydralisk",at_least:24}` or `minerals_at_least:400`.
-See the manual topic `tactics-wait` for the full list. Other roles' messages,
-attack alerts, new threats and each increase in either own count in
-`visible_losses_this_run` always interrupt waiting. Review the latest reports
-on wake. An interrupted wait grants no authority to resume play.
+Only messages from other roles always wake you during play. You choose all
+battlefield triggers, including `wake_on_threat` (default false) or specific
+`event_kinds`. The `own_unit_lost` and `own_building_lost` events use increases
+in `visible_losses_this_run`. See `tactics-wait`. An interruption grants no control.
 
 ## Automatic information
 

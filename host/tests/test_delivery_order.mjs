@@ -72,14 +72,11 @@ function readReferences(rpc,count){
   }
 }
 
-test('Operator cannot mute threat wake or wait or finish without a reason, even across calls',async t=>{
+test('Operator may omit a wait reason and select wake conditions without weakening finish',async t=>{
   const {driver,rpc,wire,diagnostics,action,reply}=setup(t);
   const wait={op:'wait_until',args:{timeout_ms:13000}};
   const blocked=[
-    [{...wait,args:{...wait.args,wake_on_threat:false}},'threat_wake_required'],
-    [{...wait,purpose:'Expected attack',args:{...wait.args,wake_on_threat:false,
-      event_kinds:['own_under_attack']}},'threat_wake_required'],
-    [wait,'wait_purpose_required'],
+    [{...wait,purpose:null},'wait_purpose_required'],
     [{...wait,purpose:'\\r\\n\\n'},'wait_purpose_required'],
     [{...wait,purpose:'—'},'wait_purpose_required'],
     [{...wait,purpose:'\\u2063\\x0a'},'wait_purpose_required'],
@@ -99,7 +96,10 @@ test('Operator cannot mute threat wake or wait or finish without a reason, even 
       {status:'rejected',reason,command_sent:false,automatic_retry:false});
     assert.ok(diagnostics.some(d=>d.kind==='action_resolution'&&d.callId===id&&d.reason===reason));
   }
-  for(const args of [{...wait,purpose:'等待生产完成',args:{timeout_ms:30000,wake_on_threat:true}},
+  for(const args of [wait,{...wait,args:{...wait.args,wake_on_threat:false}},
+    {...wait,purpose:'Expected attack',args:{...wait.args,wake_on_threat:false,
+      event_kinds:['own_under_attack']}},
+    {...wait,purpose:'等待生产完成',args:{timeout_ms:30000,wake_on_threat:true}},
     {...wait,purpose:'Wait for the transport to land'}, {op:'camera',args:{x:10,y:14}}]){
     const id=await action(args);
     assert.deepEqual(wire.find(row=>row.id===id),{...args,id});
@@ -108,6 +108,25 @@ test('Operator cannot mute threat wake or wait or finish without a reason, even 
     reply(id);
     await driver.actionTail;
   }
+});
+
+test('a wait without default threat wake still delivers attack info and ACKs only after acceptance',async t=>{
+  const gate=Promise.withResolvers();
+  const {base,driver,wire,submitted,action,give}=setup(t,{gate});
+  const id=await action({op:'wait_until',args:{timeout_ms:4000,wake_on_threat:false}});
+  give(packet(31,{source:'events',update:'append',result:{event_count:1,events:[
+    {kind:'own_under_attack',sequence:31,observed_tick_ms:3000}]}}));
+  await until(()=>submitted.length===1);
+  assert.equal(submitted[0].method,'turn/steer');
+  const records=JSON.parse(submitted[0].params.input[0].text)[0].records;
+  assert.equal(records.find(r=>r.source==='events').result.events[0].kind,'own_under_attack');
+  assert.equal(wire.some(x=>x.type==='delivery_ack'),false);
+  gate.resolve({turnId:'acting'});
+  await base.deliveryTail;
+  assert.deepEqual(wire.filter(x=>x.type==='delivery_ack'),[{type:'delivery_ack',delivery_id:'31'}]);
+  give({type:'response',id,result:{status:'timeout',triggered_by:'timeout',command_sent:false}});
+  give({type:'delivery_complete',id});
+  await driver.actionTail;
 });
 
 test('an explicit Operator finish reason reaches the worker unchanged',async t=>{

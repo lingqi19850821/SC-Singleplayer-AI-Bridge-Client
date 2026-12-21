@@ -2,7 +2,7 @@
 
 [English](#english) · [简体中文](#simplified-chinese) · [繁體中文](#traditional-chinese)
 
-**0.1.0-beta.6** · [Known issues](#known-issues) · [已知问题](#known-issues-zh-hans) · [已知問題](#known-issues-zh-hant)
+**0.1.0-beta.7** · [Known issues](#known-issues) · [已知问题](#known-issues-zh-hans) · [已知問題](#known-issues-zh-hant)
 
 > **Beta** · Host and Desktop are released together. The code changes frequently, and features may change between versions.
 >
@@ -30,6 +30,7 @@ Suppose your army has just moved out when a base comes under attack. Tactics mig
 - **What the AI can see.** An alert can mark the site of an attack while the attacker stays hidden in the fog of war. Operator can see the names and positions of your own units across the map and issue orders to selected units off screen.
 - **Learn from the game.** When the AI selects one unit and its panel stays stable for two seconds, it can learn the visible attributes. Learning abilities requires the normal command card of one of your own units. Once victory or defeat is confirmed, each agent reviews the mission and can keep its own notes for future games.
 - **Resume a saved mission.** Ask Interaction to save or load a game. When a save has matching AI context, the team can also recover the briefing and recent conversation.
+- **Read scripts.** Connect Desktop to the Host and open **Script library** beside **Save management**. You can browse each role’s history before creating a team.
 
 ### Ask a coding assistant to build the client
 
@@ -86,20 +87,28 @@ To pause, ask Interaction to open the game menu. Wait for the menu to appear and
 
 <a id="known-issues"></a>
 
-### Known issues · 0.1.0-beta.6
+### Known issues · 0.1.0-beta.7
 
-**After a mid-mission cutscene, the game may stay paused.** Host can open the game menu while returning control to the agents and then wait for that same menu to close. If the cutscene has ended, no victory or defeat screen is visible and you want to continue, tell Interaction **“Continue the current mission.”** This restored play in one campaign test. Wait for the handoff confirmation. A pause alone does not mean the mission is over.
+**Save and pause can leave the battle running.** In one Beta 7 game, the mission timer dropped from 4:58 to 4:43 after saving, before Interaction reopened the Game Menu. Units came under fire during that gap. Check that the menu is open and the timer has stopped. Interaction once returned garbled text instead of a confirmation.
 
-- **Operator can miss the chance to react.** A threat wakes the current wait, but Operator can start another wait in the same loop before reconsidering its orders. Orders already in progress can also delay a response. In one fight, a retreat request came about 8.5 seconds after the first alert. The first group could no longer be selected, so the rest of the command sequence did not run.
+- **Resuming during a handoff.** If you ask to save and pause while a tactical load is handing control back, a later resume can wait for both Operator and Tactics. In one test, Tactics took another 4.4 seconds after Operator was ready. The game was paused for that wait.
+- **Script history can be incomplete.** All five scripts that requested a tactical load in one mission retained their source but lacked a completion receipt. A background script completed five action chains while its summary counted two. Check the game before repeating an order.
+- **Waiting for construction.** An Operator script used `construction_completed` instead of `building_completed`. A Hatchery finished, but the script woke about 4.5 seconds later when a unit hatched.
+- **Spell reports with API v68.** Operator saw `stasis_field` on affected units. While Tactics was waiting, its summaries missed the effect and it learned of it from Operator. Some hits named Psionic Storm as `tPsionic Storm`. Arbiter Recall has no dedicated visual report, so a missing alert cannot rule out a cast.
+
+**Returning from a mid-mission cutscene.** Beta 6 could wait indefinitely for a menu opened by the Host. Beta 7 checks that the same mission can continue and waits for fresh readiness from both gameplay roles before releasing its own pause. Player pauses remain in effect. If the screen is uncertain, check that there is no victory or defeat window before asking Interaction to continue the mission.
+
+- **Operator may be late to react.** Each role chooses which game events can end its wait. Incoming role messages interrupt waits. Attack reports still arrive. An operation already submitted to the game cannot be taken back. In a Beta 6 test, an attempted retreat reached the Host about 8.5 seconds after the alert. The first group could no longer be selected.
 - **A completed command can move the wrong units.** When units overlap, selecting by position and immediately issuing an order can send the wrong group. In one case, workers went through a Nydus Canal instead of combat units.
 - **Interaction may give an unrelated reply.** This happened once after a request to resume. The cause and frequency are unknown. Check the handoff message to see whether control has returned.
-- **Tactics can retry a wait when reports arrive quickly.** Host rejects a wait based on an older report so that a new alert or message is handled first. Repeated attempts take extra model calls. They do not suspend Operator.
+- **Tactics can keep waiting across ordinary updates.** New resource totals alone no longer invalidate a pending request. A new role message, authority change or stale turn can still interrupt it.
 
 ### Limits, cost and data
 
 - **Compatibility.** Mod support is unverified. Build the native bridge and loaders from the same `v68` API revision you use with Host. Older `v67` builds can lack newer observations.
 - Three concurrent sessions share account limits. Long games can trigger context compaction or rate-limit waits. Host can pause play to protect the Operator during compaction. There is no reliable fixed cost per mission.
 - The game PC sends role inputs, including relevant text and screen content, to the model service. Local history can contain chats, logs and screen captures. By default, the public version of Host starts cleanup at **1,024 MiB** of eligible history. Review **Settings… → History…** on Desktop. Saves, recovery data, knowledge and experience are protected from that cleanup.
+- Each role may save and reuse its own scripts. The Host keeps script versions and available public JavaScript calls in `%LOCALAPPDATA%\SCAPI\host-data\script-library`, outside history cleanup. Source can include game details or text embedded in code. No script runs automatically.
 - [Local experience search](packaging/RAG_MODELS.md) uses a CPU model on Host. If it is unavailable, keyword search remains available. Voice input is optional. [Whisper Desktop](https://github.com/AtomicError/whisper-desktop/releases/tag/v3.0.1) and its [multilingual model](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-large-v3.bin) transcribe locally on the controller. Review the draft before sending it to Interaction.
 
 ### Documentation
@@ -144,6 +153,7 @@ To pause, ask Interaction to open the game menu. Wait for the menu to appear and
 - **AI 能看到什么？** 警报能指出哪里遇袭，攻击者仍可能藏在战争迷雾中。操作组能查看全图己方单位的名称和位置，也能给已经选中的屏外单位下令。
 - **从观察和复盘中学习。** AI 单独选中一个单位，等面板稳定两秒，就能学习可见属性。学习单位能力还需要看到己方单位的常规命令卡。确认胜负后，三个角色分别复盘，可以把各自的经验记下来，供以后对局查阅。
 - **存档续玩。** 你可以请交流组存档或读档。如果存档有匹配的 AI 上下文，读档时还能恢复任务简报和近期对话。
+- **查看脚本。** Desktop 连接 Host 后，在「存档管理」旁打开「脚本库」，无需创建角色就能按组查看历史记录。
 
 ### 让 AI 帮你构建
 
@@ -198,20 +208,28 @@ Desktop  ←── 局域网配对 ──→  Host  ←──→  Codex（三个
 
 <a id="known-issues-zh-hans"></a>
 
-### 已知问题 · 0.1.0-beta.6
+### 已知问题 · 0.1.0-beta.7
 
-**关卡中途的剧情结束后，游戏可能停在暂停菜单。** Host 在交还操作权时打开了菜单，随后又一直等这个菜单关闭。如果剧情已经结束，画面没有胜利或失败窗口，而且你希望继续，可以对交流组说 **“继续当前关卡”**，再等交接完成提示。一次战役实测中，这样恢复了游戏。仅凭暂停无法判断关卡是否结束。
+**存档后可能短暂失去暂停保护。** 一次 Beta 7 实测中，保存完成后游戏继续运行，任务倒计时从 4:58 走到 4:43，期间部队遭到攻击，交流组随后才重新打开 Game Menu。请看菜单是否已打开、倒计时是否停住。交流组还曾回复乱码，没有明确确认存档和暂停结果。
 
-- **操作组可能错过反应时机。** 威胁会唤醒当前等待，但操作组可能在同一个循环里立刻再次等待，未及时重新判断。正在执行的一连串命令也可能拖慢反应。一次战斗中，从首次受击警报到请求撤退约隔了 8.5 秒。第一队已无法选中，后续命令也没有执行。
+- **继续游戏可能多等一组。** 在战术读档交接期间要求存档并暂停，之后继续时，Host 可能同时等待操作组和战术组。一次实测中，操作组就绪后又等了约 4.4 秒，等待期间游戏保持暂停。
+- **脚本库的回执可能不完整。** 一局中，五次发起战术读档的脚本都保留了原文，却缺少完成回执。一段后台脚本完成了五条动作链，摘要只计入两条。重复下令前请先核对游戏里的结果。
+- **等待建筑完工时可能错过通知。** 操作组脚本曾把 `building_completed` 写成 `construction_completed`。孵化场完工后，脚本又等了约 4.5 秒，直到一个单位孵化才被唤醒。
+- **配合 API v68 时的技能反馈。** 操作组看到了单位身上的静滞力场（`stasis_field`），战术组等待期间的摘要却没有显示，后来靠操作组转告才得知。部分受击记录把心灵风暴写作 `tPsionic Storm`。仲裁者的召回（Recall）没有专门的特效提示，不能据此排除对方施法。
+
+**关卡中途的剧情结束后**，Beta 6 曾停在 Host 自己打开的菜单。Beta 7 会确认同一关卡仍可继续，等战术和操作两组本次都就绪后，只解除本次 Host 持有的暂停。玩家的暂停仍然保留。画面无法确认时，先检查是否出现胜败窗口，再决定是否要求交流组继续本关。
+
+- **操作组可能错过反应时机。** 两组自行选择哪些战况可以打断等待。彼此来信会中断等待，受击战报继续发送。已经交给游戏的命令不能撤回。Beta 6 曾在受击后约 8.5 秒发起撤退，第一队已无法选中。
 - **命令执行成功也可能选错单位。** 多种单位重叠时，按位置选择后立即下令可能调错队伍。实测中曾把工蜂当成作战单位送进坑道。
 - **交流组可能答非所问。** 一次请求继续游戏后，交流组回复了一句无关文字。原因和发生频率尚不清楚。操作权是否已交回，请看交接完成提示。
-- **战术组在密集战报下可能反复申请待命。** 有新消息或警报时，Host 会拒绝依据旧战报发出的待命请求，让战术组先处理新信息。反复尝试会增加模型调用次数，期间操作组仍能行动。
+- **战术组可在常规战报更新后继续待命。** 资源数量等普通变化不会单独使申请失效。新组间消息、权限变化和旧回合仍可能中断待命。
 
 ### 已知限制、消耗与数据
 
 - **版本兼容。** MOD 兼容性未经验证。请用 Host 所选的 `v68` API 源码编译配套的原生桥和加载器。较早的 `v67` 构建可能缺少新观察能力。
 - 三个角色并行使用账号额度。长局可能遇到上下文压缩或限流等待。操作角色压缩上下文期间，Host 可能暂停游戏。每关没有可靠的固定费用估计。
 - 游戏电脑会将角色需要的文字、画面等输入发送给模型服务。本地历史可能包含对话、日志和画面截图。公开版 Host 默认在可清理历史达到 **1,024 MiB** 时启动清理。可在 Desktop 的「设置… → 历史记录…」查看。存档、恢复数据、知识和经验不在清理范围内。
+- 各角色可自行编写和复用自己的脚本。Host 将脚本版本及可取得的公开 JavaScript 调用原文保存在 `%LOCALAPPDATA%\SCAPI\host-data\script-library`，不随历史清理。代码可能含游戏细节或写入其中的文字。入库不会自动执行。
 - [本地经验检索](packaging/RAG_MODELS.md)在 Host 上使用 CPU 模型，模型不可用时仍可用关键词查询。语音输入可选。[Whisper Desktop](https://github.com/AtomicError/whisper-desktop/releases/tag/v3.0.1) 和[多语种模型](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-large-v3.bin)在操作电脑上本地转写。核对草稿后再发给交流角色。
 
 ### 文档导航
@@ -256,6 +274,7 @@ Desktop  ←── 局域网配对 ──→  Host  ←──→  Codex（三个
 - **AI 能看到什麼？** 警報能指出哪裡遇襲，攻擊者仍可能藏在戰爭迷霧中。操作組能查看全圖己方單位的名稱和位置，也能對已選取但移出畫面的單位下令。
 - **從觀察與戰後檢討中學習。** AI 單獨選取一個單位，等面板穩定兩秒，就能學習可見屬性。學習單位能力還需要看到己方單位的一般指令卡。確認勝負後，三個角色分別回顧這場對局，可以把各自的經驗記下來，供日後查閱。
 - **存檔續玩。** 你可以請交流組存檔或讀檔。如果存檔有相符的 AI 上下文，讀檔時也能還原任務簡報和近期對話。
+- **查看腳本。** Desktop 連線至 Host 後，在「存檔管理」旁開啟「腳本庫」，無需建立角色就能按組查看歷史記錄。
 
 ### 讓 AI 幫你建置
 
@@ -310,20 +329,28 @@ Desktop  ←─ 區域網路配對 ─→  Host  ←──→  Codex（三個角
 
 <a id="known-issues-zh-hant"></a>
 
-### 已知問題 · 0.1.0-beta.6
+### 已知問題 · 0.1.0-beta.7
 
-**關卡中途的劇情結束後，遊戲可能停在暫停選單。** Host 在交還操作權時開啟了選單，隨後又一直等這個選單關閉。如果劇情已經結束，畫面沒有勝利或失敗視窗，而且你希望繼續，可以對交流組說 **「繼續目前的關卡」**，再等交接完成提示。一次戰役實測中，這樣恢復了遊戲。僅憑暫停無法判斷關卡是否結束。
+**存檔後可能短暫失去暫停保護。** 一次 Beta 7 實測中，儲存完成後遊戲繼續執行，任務倒數從 4:58 走到 4:43，期間部隊遭到攻擊，交流組隨後才重新開啟 Game Menu。請確認選單已開啟，倒數也已停止。交流組還曾回覆亂碼，沒有明確確認存檔和暫停結果。
 
-- **操作組可能錯過反應時機。** 威脅會喚醒當前的等待，但操作組可能在同一個迴圈裡立刻再次等待，未及時重新判斷。執行中的一連串命令也可能拖慢反應。一次戰鬥中，從首次遇襲警報到請求撤退約隔了 8.5 秒。第一隊已無法選取，後續命令也沒有執行。
+- **繼續遊戲可能多等一組。** 在戰術讀檔交接期間要求存檔並暫停，之後繼續時，Host 可能同時等待操作組和戰術組。一次實測中，操作組就緒後又等了約 4.4 秒，等待期間遊戲保持暫停。
+- **腳本庫的回執可能不完整。** 一局中，五次發起戰術讀檔的腳本都保留了原文，卻缺少完成回執。一段背景腳本完成了五條動作鏈，摘要只計入兩條。重複下令前請先核對遊戲裡的結果。
+- **等待建築完工時可能錯過通知。** 操作組腳本曾把 `building_completed` 寫成 `construction_completed`。孵化場完工後，腳本又等了約 4.5 秒，直到一個單位孵化才被喚醒。
+- **搭配 API v68 時的技能回報。** 操作組看到了單位身上的靜滯力場（`stasis_field`），戰術組等待期間的摘要卻沒有顯示，後來靠操作組轉告才得知。部分受擊記錄把心靈風暴寫作 `tPsionic Storm`。仲裁者的召回（Recall）沒有專門的特效提示，無法據此排除對方施法。
+
+**關卡中途的劇情結束後**，Beta 6 曾停在 Host 自己開啟的選單。Beta 7 會確認同一關卡仍可繼續，等戰術和操作兩組本次都就緒後，只解除本次 Host 持有的暫停。玩家的暫停仍然保留。畫面無法確認時，先檢查是否出現勝敗視窗，再決定是否要求交流組繼續本關。
+
+- **操作組可能錯過反應時機。** 兩組自行選擇哪些戰況可以中斷等待。彼此來訊會中斷等待，遇襲報告繼續傳送。已經交給遊戲的命令無法撤回。Beta 6 曾在遇襲後約 8.5 秒發起撤退，第一隊已無法選取。
 - **命令執行成功也可能選錯單位。** 多種單位重疊時，按位置選取後立即下令可能調錯隊伍。實測中曾把工蜂當成作戰單位送進坑道。
 - **交流組可能答非所問。** 一次請求繼續遊戲後，交流組回覆了一句無關文字。原因和發生頻率尚不清楚。操作權是否已交回，請看交接完成提示。
-- **戰術組在戰報密集時可能反覆申請待命。** 有新訊息或警報時，Host 會拒絕根據舊戰報送出的待命請求，讓戰術組先處理新資訊。反覆嘗試會增加模型呼叫次數，期間操作組仍能行動。
+- **戰術組可在例行戰報更新後繼續待命。** 資源數量等一般變化不會單獨使申請失效。新組間訊息、權限變化和舊回合仍可能中斷待命。
 
 ### 已知限制、用量與資料
 
 - **版本相容性。** MOD 相容性未經驗證。請用 Host 所選的 `v68` API 原始碼編譯配套的原生橋接程式和載入器。較早的 `v67` 版本可能缺少新的觀察能力。
 - 三個角色同時使用帳號額度。長時間遊玩可能遇到上下文壓縮或流量限制。操作角色壓縮上下文期間，Host 可能會暫停遊戲。每關沒有可靠的固定費用估計。
 - 遊戲電腦會將角色需要的文字、畫面等輸入傳送給模型服務。本機歷史記錄可能包含對話、日誌和螢幕擷取畫面。公開版 Host 預設在可清理的歷史記錄達到 **1,024 MiB** 時開始清理。可在 Desktop 的「設定… → 歷史記錄…」查看。存檔、復原資料、知識和經驗不在清理範圍內。
+- 各角色可自行編寫和重用自己的指令碼。Host 將指令碼版本及可取得的公開 JavaScript 呼叫原文保存在 `%LOCALAPPDATA%\SCAPI\host-data\script-library`，不隨歷史清理。程式碼可能包含遊戲細節或寫入其中的文字。入庫不會自動執行。
 - [本機經驗搜尋](packaging/RAG_MODELS.md)在 Host 上使用 CPU 模型，模型無法使用時仍可用關鍵字查詢。語音輸入為選用功能。[Whisper Desktop](https://github.com/AtomicError/whisper-desktop/releases/tag/v3.0.1) 和[多語言模型](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-large-v3.bin)在操作電腦上進行本機轉錄。核對草稿後再傳給交流角色。
 
 ### 文件導覽

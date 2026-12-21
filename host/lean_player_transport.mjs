@@ -139,7 +139,7 @@ export class LeanPlayerTransport {
       // gameplay information or a model-delivered action response.
       this.hostCleanupReceipt=structuredClone(result);return;
     }
-    if (['host_control_result','session_control_result','role_protection_control_result'].includes(message.type)) {
+    if (['host_control_result','session_control_result','role_protection_control_result','interrupt_action_result'].includes(message.type)) {
       const pending=this.controls.get(message.id);
       if(!pending||pending.responseType!==message.type){this.fail(new Error('unexpected host control result; do not resend'));return;}
       this.controls.delete(message.id);pending.resolve(message.result);return;
@@ -282,7 +282,7 @@ export class LeanPlayerTransport {
     catch (error) { this.blocked = true; throw error; }
   }
 
-  async request(request) {
+  async request(request,{signal}={}) {
     if (this.deliveryError) throw this.deliveryError;
     if (this.deferredInformation)
       throw new Error('automatic information awaits a real model-input sink; no command sent');
@@ -293,6 +293,10 @@ export class LeanPlayerTransport {
     if (!request || typeof request !== 'object' || Array.isArray(request) ||
         typeof request.op !== 'string' || 'id' in request)
       throw new Error('public op required; transport owns request id');
+    if(signal?.aborted)return {result:{status:'interrupted',reason:signal.reason,
+      command_sent:false,automatic_retry:false,...(request.op==='action_chain'?
+        {interrupted_by:signal.reason,completed_steps:0,total_steps:request.args?.steps?.length,steps:[]}:
+        {triggered_by:signal.reason,elapsed_ms:0,events:[]})}};
     const id = `lean-${++this.sequence}`;
     const wire = JSON.stringify({ ...request, id }) + '\n';
     let current;
@@ -302,6 +306,15 @@ export class LeanPlayerTransport {
     // Serialization completed BEFORE publication; there is exactly one write.
     this.requestTiming('transport_publish',current);
     this.child.stdin.write(wire, error => { if (error) this.fail(error); });
+    // This lane can only ask the current operation to stop. The ordinary
+    // response remains the sole authority on how many steps actually ran.
+    const interrupt=()=>{
+      if(this.pending!==current||current.received||current.settled)return;
+      this.privateControl('interrupt_action',{request_id:id,reason:signal.reason})
+        .catch(error=>this.fail(error));
+    };
+    signal?.addEventListener('abort',interrupt,{once:true});
+    if(signal?.aborted)interrupt();
     try {
       const response = await this.wait(promise, `response ${id} not observed; use result(), never resend`);
       return response;
@@ -310,7 +323,7 @@ export class LeanPlayerTransport {
       this.blocked = true;
       if (this.pending?.id === id) this.pending.settled = true;
       throw error;
-    }
+    }finally{signal?.removeEventListener('abort',interrupt);}
   }
 
   async control(args) {

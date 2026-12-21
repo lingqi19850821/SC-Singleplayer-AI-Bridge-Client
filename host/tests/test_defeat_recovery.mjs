@@ -64,10 +64,21 @@ async function fixture(t, {withSave = false, currentMissionSave = false, sameRun
         return {code: 0, signal: null, native_cleanup_status: 'cleaned',
           native_cleanup_verified: true, native_cleanup: {fully_withdrawn: true}};
       },
-      async sessionControl({phase, run_ref}) {
+      async sessionControl({phase, run_ref, generation}) {
         trace.push([phase, run_ref]);
         assert.equal(run_ref, state.run_ref);
         if (phase === 'observe') return {...state, visible_phase: {available: false, reason: 'native_visible_phase_unavailable'}};
+        if (state.menu_state && ['hold', 'health', 'release'].includes(phase)) {
+          const released = phase === 'release';
+          if (released) {
+            assert.equal(cu.admission, false);
+            assert.equal(state.control === 'player' || state.handoff_pause_owned, true);
+            setScene(state, 'playing');
+          }
+          return structuredClone({generation, handoff_held: !released, gameplay_allowed: released,
+            compaction_blocked: false, role_protection_blocked: false, ...state,
+            status: released ? 'released' : phase === 'hold' ? 'held' : 'healthy'});
+        }
         if (phase === 'health') return structuredClone(state);
         if (phase === 'freeze') return {actions_frozen: true, in_flight: 0};
         if (phase === 'release') {
@@ -422,6 +433,197 @@ test('visual victory still waits for the player without defeat recovery or episo
   h.assertFrozen();
   assert.equal(h.trace.some(([phase]) => phase === 'end'), false);
   assert.equal(h.deliveries.tactics.some(row => row.type === 'defeat_recovery_request'), false);
+});
+
+function setScene(state, scene) {
+  const menu_open = scene === 'host' || scene === 'player';
+  const paused = scene !== 'playing';
+  const control = scene === 'script' ? 'script' : paused ? 'paused' : 'player';
+  Object.assign(state, {paused, menu_open, control, handoff_pause_owned: scene === 'host',
+    handoff_pause_sampled: scene === 'host', menu_state: {status: 'observed', active: true, paused, menu_open, control},
+    visible_phase: {available: false, phase: 'unknown', fresh: false, reason: 'native_observer_unavailable'}});
+}
+
+async function cutscene(t, scene = 'host', outcome = 'non_victory') {
+  const h = await fixture(t);
+  setScene(h.defeatedHealth, 'script');
+  const id = await h.beginProbe();
+  setScene(h.defeatedHealth, scene);
+  const result = outcome === 'failed' ? await h.tool('interaction', 'scapi_session_observation',
+    {event: 'outcome_failed', outcome_request_id: id, failure_reason: 'image_unavailable'}) : await h.outcome(outcome, id);
+  assert.equal(result.status, 'waiting_for_player_resume', JSON.stringify(result));
+  h.assertFrozen();
+  return h;
+}
+
+for (const scene of ['host', 'playing']) {
+  test(`cutscene / ${scene}: two fresh role declarations before the first same-run camera receipt`, async t => {
+    const h = await cutscene(t, scene);
+    h.defeatedHealth.information_pending = true;
+    await h.client.observeSessionPhase();
+    assert.equal(h.session.phase, 'outcome_pause_wait');
+    h.defeatedHealth.information_pending = false;
+    await h.client.observeSessionPhase();
+    assert.deepEqual(h.session.challenge?.requiredRoles, ['tactics', 'operator']);
+    const current = h.readyArgs();
+    for (const role of ['tactics', 'operator']) {
+      const request = h.deliveries[role].findLast(input => input.type === 'session_readiness_request');
+      assert.equal(request.challenge_id, current.challenge_id);
+      assert.doesNotMatch(request.instruction, /开局|startup Tips/);
+    }
+    const [first, second] = scene === 'host' ? ['operator', 'tactics'] : ['tactics', 'operator'];
+    expectAccepted(await h.tool(first, 'scapi_session_ready', current));
+    for (const stale of [{generation: 'old'}, {challenge_id: 'old'}, {run_ref: 'old'}]) {
+      assert.equal((await h.tool(second, 'scapi_session_ready', {...current, ...stale})).status, 'rejected');
+    }
+    await h.action();
+    h.assertFrozen();
+    assert.equal(h.trace.some(([phase]) => phase === 'action'), false);
+    expectAccepted(await h.tool(second, 'scapi_session_ready', current));
+    assert.equal(h.session.phase, 'playing');
+    assert.deepEqual(await h.action(), {status: 'fixture_action_forwarded', run_ref: oldRun});
+    assert.deepEqual(h.trace.filter(([phase]) => ['release', 'action', 'end'].includes(phase)),
+      [['release', oldRun], ['action', oldRun, 'camera']]);
+  });
+}
+
+test('cutscene lock and player menu never trigger automatic close, Tactics preparation retains both roles', async t => {
+  const h = await cutscene(t, 'script');
+  for (const scene of ['script', 'player']) {
+    setScene(h.defeatedHealth, scene);
+    await h.client.observeSessionPhase();
+    assert.equal(h.session.phase, 'outcome_pause_wait');
+    h.assertFrozen();
+  }
+  h.client.roles.tactics.phase = 'compacting';
+  setScene(h.defeatedHealth, 'playing');
+  await h.client.observeSessionPhase();
+  assert.equal(h.session.phase, 'role_preparation_wait');
+  h.client.roles.tactics.phase = 'active';
+  await h.session.rolePrepared();
+  assert.deepEqual(h.session.challenge?.requiredRoles, ['tactics', 'operator']);
+  h.assertFrozen();
+});
+
+for (const outcome of ['failed', 'unknown']) {
+  test(`cutscene ${outcome} observation cannot start an automatic handoff`, async t => {
+    const h = await cutscene(t, 'playing', outcome);
+    await h.client.observeSessionPhase();
+    assert.equal(h.session.phase, 'outcome_pause_wait');
+    h.assertFrozen();
+  });
+}
+
+test('cutscene late readiness after Stop or a replacement capture cannot release a menu', async t => {
+  for (const change of ['stop', 'epoch', 'capture', 'generation', 'player', 'script']) {
+    const h = await cutscene(t);
+    await h.client.observeSessionPhase();
+    const current = h.readyArgs();
+    expectAccepted(await h.tool('operator', 'scapi_session_ready', current));
+    if (change === 'stop') h.session.stop();
+    if (change === 'epoch') h.defeatedHealth.session.epoch++;
+    if (change === 'capture') h.defeatedHealth.capture_generation++;
+    if (change === 'generation') h.defeatedHealth.generation = 'old';
+    if (change === 'player' || change === 'script') setScene(h.defeatedHealth, change);
+    await h.tool('tactics', 'scapi_session_ready', current);
+    h.assertFrozen();
+  }
+});
+
+test('cutscene rejects stale native evidence and rechecks an unowned menu without reusing readiness', async t => {
+  const h = await cutscene(t);
+  for (const visible_phase of [
+    {available: false, fresh: false, phase: 'unknown', reason: 'stale_observation'},
+    {available: true, fresh: false, phase: 'victory_visible', sequence: 10},
+  ]) {
+    h.defeatedHealth.visible_phase = visible_phase;
+    await h.client.observeSessionPhase();
+    assert.equal(h.session.phase, 'outcome_pause_wait');
+    h.assertFrozen();
+  }
+  setScene(h.defeatedHealth, 'host');
+  h.defeatedHealth.handoff_pause_sampled = false; // prewarm is optional
+  await h.client.observeSessionPhase();
+  const old = h.readyArgs();
+  expectAccepted(await h.tool('operator', 'scapi_session_ready', old));
+  setScene(h.defeatedHealth, 'player');
+  await h.tool('tactics', 'scapi_session_ready', old);
+  assert.equal(h.session.phase, 'outcome_pause_wait');
+  h.assertFrozen();
+  setScene(h.defeatedHealth, 'playing');
+  await h.client.observeSessionPhase();
+  const current = h.readyArgs();
+  assert.notEqual(current.challenge_id, old.challenge_id);
+  assert.equal((await h.tool('operator', 'scapi_session_ready', old)).status, 'rejected');
+  expectAccepted(await h.tool('tactics', 'scapi_session_ready', current));
+  h.assertFrozen();
+  expectAccepted(await h.tool('operator', 'scapi_session_ready', current));
+  assert.equal(h.session.phase, 'playing');
+});
+
+test('cutscene Tactics delivery acknowledgement cannot release an interrupted challenge', async t => {
+  for (const stop of [false, true]) {
+    const h = await cutscene(t);
+    let accept;
+    const delivery = new Promise(resolve => { accept = resolve; });
+    const tactics = h.client.roles.tactics;
+    const deliver = tactics.deliver;
+    tactics.deliver = async (...args) => { await delivery; return deliver(...args); };
+    await h.client.observeSessionPhase();
+    const current = h.readyArgs();
+    for (const role of ['operator', 'tactics']) expectAccepted(await h.tool(role, 'scapi_session_ready', current));
+    h.assertFrozen();
+    if (stop) h.session.stop();
+    accept();
+    await nextTurn();
+    if (stop) h.assertFrozen();
+    else {
+      assert.equal(h.session.phase, 'playing');
+      assert.deepEqual(await h.action(), {status: 'fixture_action_forwarded', run_ref: oldRun});
+    }
+  }
+});
+
+test('cutscene yields to a fresh victory, or to the normal defeat review if the script ends in defeat', async t => {
+  const victory = await cutscene(t);
+  await victory.client.observeSessionPhase();
+  const current = victory.readyArgs();
+  expectAccepted(await victory.tool('operator', 'scapi_session_ready', current));
+  victory.defeatedHealth.visible_phase = {available: true, fresh: true, phase: 'victory_visible', sequence: 2};
+  await victory.tool('tactics', 'scapi_session_ready', current);
+  assert.equal(victory.session.phase, 'victory_wait');
+  victory.assertFrozen();
+
+  const defeat = await cutscene(t, 'script');
+  defeat.session.outcomeReprobeIntervalMs = 0;
+  defeat.defeatedHealth.visible_phase = {available: true, fresh: true, phase: 'defeat_visible', sequence: 3};
+  const next = await defeat.beginProbe();
+  expectAccepted(await defeat.outcome('defeat', next, {scene: 'defeat_dialog'}));
+  defeat.instruction('defeat_recovery_acknowledge');
+  defeat.assertFrozen();
+});
+
+test('cutscene rechecks identity at binding and requires a matching native release receipt', async t => {
+  for (const change of ['binding', 'release']) {
+    const h = await cutscene(t);
+    const pipe = h.client.operator.transport;
+    const control = pipe.sessionControl.bind(pipe);
+    let reads = 0;
+    pipe.sessionControl = async args => {
+      const state = await control(args);
+      if (change === 'binding' && args.phase === 'health' && ++reads === 2) state.session.epoch++;
+      if (change === 'release' && args.phase === 'release') state.generation = 'retired';
+      return state;
+    };
+    await h.client.observeSessionPhase();
+    if (change === 'release') {
+      const current = h.readyArgs();
+      for (const role of ['tactics', 'operator']) await h.tool(role, 'scapi_session_ready', current);
+    } else h.assertFrozen();
+    assert.equal(h.session.phase, 'fault');
+    await h.action();
+    assert.equal(h.trace.some(([phase]) => phase === 'action'), false);
+  }
 });
 
 test('ordinary non-victory pause still waits for resume and restores Operator control in the same run', async t => {

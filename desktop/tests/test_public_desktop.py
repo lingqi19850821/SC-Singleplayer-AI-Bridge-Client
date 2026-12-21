@@ -474,10 +474,10 @@ class PublicDesktopTests(unittest.TestCase):
             self.assertEqual(window.settings_button.text(), button)
             self.assertEqual(window.draft.toPlainText(), "未发送的文字\nDraft")
 
-    def test_five_tabs_preserve_meaningful_finals_and_route_notice_stays_paged(self):
+    def test_six_tabs_preserve_meaningful_finals_and_route_notice_stays_paged(self):
         window = self.window
         self.assertEqual([window.tabs.tabText(index) for index in range(window.tabs.count())],
-                         ["Chat", "Communication log", "Learning", "Role experience", "Save management"])
+                         ["Chat", "Communication log", "Learning", "Role experience", "Save management", "Script library"])
         for event in (
             {"event": "assistant", "role": "interaction", "phase": "final_answer", "text": "Reply"},
             {"event": "assistant", "role": "operator", "phase": "final_answer", "text": "Action complete"},

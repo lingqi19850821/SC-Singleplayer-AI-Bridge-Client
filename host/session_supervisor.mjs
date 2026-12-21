@@ -321,7 +321,8 @@ export class SessionSupervisor {
     return !!source&&this.outcomeHandoffSource===source&&this.outcomeRecovery?.source===source;
   }
   readinessRoles(stage,source){
-    return stage!=='prestart'&&(this.isCheckpointHandoff(source)||this.isOutcomeHandoff(source)||this.isPlayerMenuHandoff(source))?
+    if(this.isOutcomeHandoff(source))return this.outcomeRecovery.dualReady?gameplayRoles:operatorOnly;
+    return stage!=='prestart'&&(this.isCheckpointHandoff(source)||this.isPlayerMenuHandoff(source))?
       operatorOnly:gameplayRoles;
   }
   challengeCurrent(challenge,phases=null,{ready=false}={}){
@@ -582,7 +583,8 @@ export class SessionSupervisor {
       return bad('outcome_probe_not_applicable');
     if(this.outcomeProbe||this.outcomeRecovery)return bad('outcome_probe_already_pending');
     this.outcomeReprobeAttempts=0;
-    const source={episodeId:this.episodeId,executionRevision:this.playerExecutionRevision};
+    const source={episodeId:this.episodeId,executionRevision:this.playerExecutionRevision,
+      automaticOutcome:true,scripted:observation.control==='script'};
     const previousPhase=this.phase,previousActions=this.actionsAllowed,previousGeneration=this.generation;
     this.invalidate();this.generation=randomUUID();this.phase='outcome_probe';
     const probe={id:randomUUID(),source,run:this.runRef,token:this.operationToken(),previousImageId:null,consumed:false};
@@ -959,7 +961,7 @@ export class SessionSupervisor {
       if(!valid())return bad('superseded_outcome_observation');
       await this.stamp('outcome_not_victory',{outcome,reason});
       if(!valid())return bad('superseded_outcome_observation');
-      if(reason)this.notify('终局核查未确认胜利：'+reason+'。保留当前暂停；实际恢复后主机重新确认操作组就绪。');
+      if(reason||outcome==='unknown')this.notify('终局核查未确认当前画面：'+(reason||'画面不明')+'。保留当前暂停，等待明确指令。');
       return {status:'waiting_for_player_resume',outcome,reason,session:this.status()};
     }catch(error){if(!valid())return bad('superseded_outcome_observation');this.phase='outcome_blocked';
       await this.stamp('outcome_observation_blocked',{reason:error.message});
@@ -972,6 +974,36 @@ export class SessionSupervisor {
     this.notify('终局核查的CU退出未确认：'+error.message+'。尚未放行API或下一关。');
     return {status:'failed',reason:error.message,cu_cleanup_verified:false,session:this.status(),automatic_retry:false};
   }
+  // A worker hold can open Menu between the last script frame and health.
+  // The worker verifies script release before opening its own native menu.
+  // Its optional prewarm sample is not proof of ownership or a prerequisite.
+  outcomeBarrier(state,recovery){
+    const menu=state.menu_state;
+    if(!this.sameRun(state)||!Number.isInteger(state.session?.pid)||!Number.isInteger(state.capture_generation)||
+        state.generation!==this.generation||state.handoff_held!==true||state.gameplay_allowed!==false||
+        state.api_healthy!==true||state.capture_healthy!==true||state.startup_complete!==true||
+        menu?.active!==true||menu.control!==state.control||menu.paused!==state.paused||menu.menu_open!==state.menu_open)
+      return this.fault('outcome_resume_identity_or_health_changed');
+    const visible=state.visible_phase;
+    if(visible?.available===true&&visible.fresh===true&&visible.phase==='victory_visible'&&
+        Number.isSafeInteger(visible.sequence)&&visible.sequence>this.phaseSequence)
+      return this.confirmNativeVictory(visible);
+    const owned=state.handoff_pause_owned===true&&state.control==='paused'&&state.paused===true&&state.menu_open===true;
+    const playable=state.handoff_pause_owned===false&&state.control==='player'&&state.paused===false&&state.menu_open===false;
+    // The native observer can be unavailable by design. In that case the
+    // current bound CU image, not an unavailable native signal, ruled out victory.
+    const observed=visible?.available===false?
+      visible.reason==='native_observer_unavailable'||visible.reason==='visible_boundary_unverified'&&visible.fresh===true:
+      visible?.available===true&&visible.fresh===true&&['paused','playing'].includes(visible.phase);
+    if(observed&&state.compaction_blocked===false&&state.role_protection_blocked===false&&(owned||playable))return null;
+    // A player menu, a new script lock or a stale observation during readiness
+    // invalidates this challenge. Resume polling with actions still frozen.
+    if(this.phase!=='outcome_pause_wait'){
+      this.invalidate();this.phase='outcome_pause_wait';this.outcomeHandoffSource=null;
+      recovery.token=this.operationToken();
+    }
+    return Promise.resolve({status:'waiting_for_player_resume',session:this.status()});
+  }
   resumeOutcome(){
     const recovery=this.outcomeRecovery;
     const valid=()=>!this.stopped&&recovery&&this.outcomeRecovery===recovery&&this.currentPlayerSource(recovery.source)&&this.current(recovery.token,['outcome_pause_wait']);
@@ -982,22 +1014,37 @@ export class SessionSupervisor {
       if(health?.status==='pending'||health?.information_pending===true||health?.capture_healthy===false||health?.startup_complete===false)
         return {status:'waiting_for_current_health',reason:health?.reason??'current_baseline_pending',session:this.status()};
       if(!this.validHealth(health)||!this.sameRun(health))return this.fault('outcome_resume_identity_or_health_changed');
-      // A real human Menu pause is the only pause that must never auto re-probe.
-      if(health.menu_open===true)return {status:'waiting_for_player_resume',session:this.status()};
-      if(health.paused===true){
+      if(recovery.outcome!=='non_victory'||recovery.reason)
+        return {status:'waiting_for_player_resume',session:this.status()};
+      if(health.control==='script'&&recovery.source.automaticOutcome)recovery.source.scripted=true;
+      if(health.menu_open===true&&health.handoff_pause_owned!==true){
+        recovery.playerMenuObserved=true;
+        return {status:'waiting_for_player_resume',session:this.status()};
+      }
+      const visible=health.visible_phase;
+      const nativeTerminal=visible?.available===true&&visible.fresh===true&&
+        ['victory_visible','defeat_visible'].includes(visible.phase);
+      if(nativeTerminal?visible.phase==='defeat_visible':health.paused===true&&health.menu_open===false){
+        if(health.generation!==undefined&&health.generation!==this.generation)
+          return this.fault('outcome_resume_identity_or_health_changed');
         const attempts=Number.isSafeInteger(recovery.attempts)?recovery.attempts:0;
         const elapsed=this.outcomeNow()-recovery.lastObservedAt;
-        // Unknown/failure outcomes retain their actual reason and never loop CU.
-        if(health.menu_open===false&&recovery.outcome==='non_victory'&&!recovery.reason&&
-          attempts<this.outcomeReprobeMaxAttempts&&Number.isFinite(elapsed)&&
+        if(attempts<this.outcomeReprobeMaxAttempts&&Number.isFinite(elapsed)&&
           elapsed>=this.outcomeReprobeIntervalMs)
           return this.reprobeOutcome(recovery);
         return {status:'waiting_for_player_resume',session:this.status()};
       }
-      if(health.paused!==false||health.menu_open!==false||health.control!=='player')
+      recovery.dualReady=recovery.source.automaticOutcome&&
+        (recovery.source.scripted||!recovery.playerMenuObserved||health.handoff_pause_owned===true||nativeTerminal);
+      if(recovery.dualReady){
+        const blocked=this.outcomeBarrier(health,recovery);if(blocked)return blocked;
+      }else if(health.paused!==false||health.menu_open!==false||health.control!=='player')
         return {status:'waiting_for_player_resume',session:this.status()};
       this.phase='binding';this.outcomeHandoffSource=recovery.source;
-      await this.stamp('outcome_resume_binding');return this.bindHandoff(this.operationToken(),recovery.source);
+      const token=this.operationToken();await this.stamp('outcome_resume_binding');
+      if(this.stopped||!this.current(token,['binding'])||!this.currentPlayerSource(recovery.source))
+        return bad('superseded_outcome_resume');
+      return this.bindHandoff(token,recovery.source);
     },valid);
     this.outcomeResumeTask=task;task.finally(()=>{if(this.outcomeResumeTask===task)this.outcomeResumeTask=null;}).catch(()=>{});return task;
   }
@@ -1197,6 +1244,10 @@ export class SessionSupervisor {
     const valid=()=>!this.stopped&&(!playerSource||this.currentPlayerSource(playerSource))&&this.current(token,['binding']);
     const health=await this.game.health({guard:valid,keep_cu:this.executionOwnsCu()});if(!valid())return bad('superseded_session_binding');
     if(!this.validHealth(health))return this.fault('current_episode_health_unconfirmed');
+    const scripted=this.isOutcomeHandoff(playerSource)&&this.outcomeRecovery.dualReady;
+    if(scripted){
+      const blocked=this.outcomeBarrier(health,this.outcomeRecovery);if(blocked)return blocked;
+    }
     const execution=this.currentExecution();
     const restart=execution?.source===playerSource?execution.restart:null;
     const freeze=execution?.source===playerSource?execution.cuFreeze:null;
@@ -1213,6 +1264,10 @@ export class SessionSupervisor {
     this.health=health;
     const held=await this.game.hold({run_ref:this.runRef,generation:this.generation,guard:valid});
     if(!valid())return bad('superseded_session_binding');
+    if(scripted){
+      if(held?.status!=='held')return this.fault('outcome_hold_unconfirmed');
+      const blocked=this.outcomeBarrier(held,this.outcomeRecovery);if(blocked)return blocked;
+    }
     if(held&&typeof held==='object'&&held.handoff_pause_owned!==undefined)
       this.health={...this.health,paused:held.paused,menu_open:held.menu_open,
         handoff_pause_owned:held.handoff_pause_owned};
@@ -2660,7 +2715,7 @@ export class SessionSupervisor {
     const actionSeq=this.hostCounter(this.actionSeqSource);
     const goalVersion=this.hostCounter(this.goalVersionSource);
     const prewarmPaused=this.hasTips===true||this.health?.handoff_pause_owned===true;
-    const opening=stage==='prestart'||stage==='handoff'&&requiredRoles===gameplayRoles;
+    const opening=stage==='prestart'||stage==='handoff'&&requiredRoles===gameplayRoles&&!this.isOutcomeHandoff(playerSource);
     for(const role of requiredRoles){
       const input={type:'session_readiness_request',stage,challenge_id:challenge.id,generation:challenge.generation,
         episode_id:challenge.token.episodeId,run_ref:challenge.run,briefing:this.briefing??null,
@@ -2786,6 +2841,9 @@ export class SessionSupervisor {
     }else{
       const health=await this.game.health({guard:()=>!this.stopped&&valid(['handoff_ready']),keep_cu:this.executionOwnsCu()});if(!valid(['handoff_ready']))return;
       if(!this.validHealth(health)||!this.sameRun(health))return this.fault('handoff_health_or_identity_changed');
+      if(this.isOutcomeHandoff(challenge.playerSource)&&this.outcomeRecovery.dualReady){
+        const blocked=this.outcomeBarrier(health,this.outcomeRecovery);if(blocked)return blocked;
+      }
       const execution=this.currentExecution();
       if(this.executionOwnsCu()&&!execution.apiRequested){
         challenge.advancing=false;
@@ -2872,6 +2930,10 @@ export class SessionSupervisor {
       return this.fault('post_loading_player_control_unconfirmed');
     }
     const protectedRecovery=challenge.stage==='recovery'&&health.role_protection_blocked===true;
+    const scripted=outcomeHandoff&&this.outcomeRecovery.dualReady;
+    if(scripted){
+      const blocked=this.outcomeBarrier(health,this.outcomeRecovery);if(blocked)return blocked;
+    }
     if(playerMenuHandoff){
       const priorRelease=this.playerMenu.handoffRelease;
       const priorCleanup=priorRelease?await priorRelease:null;
@@ -2948,7 +3010,12 @@ export class SessionSupervisor {
     const release=await this.game.release({run_ref:this.runRef,generation:this.generation,
       guard:()=>!this.stopped&&valid(['releasing_cu'])});
     if(!valid(['releasing_cu']))return bad('superseded_handoff');
-    if(release.gameplay_allowed!==true)return this.fault('native_handoff_release_unconfirmed');
+    if(release.gameplay_allowed!==true||scripted&&(release.status!=='released'||!this.sameRun(release)||
+        release.generation!==this.generation||release.handoff_held!==false||release.handoff_pause_owned!==false||
+        release.api_healthy!==true||release.capture_healthy!==true||release.menu_state?.active!==true||
+        release.role_protection_blocked!==false||release.compaction_blocked!==false||
+        release.control!=='player'||release.paused!==false||release.menu_open!==false))
+      return this.fault('native_handoff_release_unconfirmed');
     this.playerMenu=null;this.phase='playing';this.actionsAllowed=true;this.hasTips=false;this.tipsVisible=false;
     this.tipsCloseAuthorized=false;
     if(this.defeatRecovery?.execution.source===challenge.playerSource)this.defeatRecovery=null;
@@ -2962,7 +3029,7 @@ export class SessionSupervisor {
       '当前关已从头重开，操作已恢复 API 控制，战术可根据新局状态制定计划。':playerMenuHandoff?
       '本关已继续，操作组已恢复 API 控制。':checkpointHandoff?
       '存读档操作已结束，操作组已恢复 API 控制。':outcomeHandoff?
-      '终局核查恢复完成，主机已重新确认操作组就绪并恢复 API 控制；交流继续接收游戏信息。':
+      (scripted?'剧情结束，战术和操作均已就绪，已恢复 API 控制。':'终局核查恢复完成，操作组已就绪并恢复 API 控制。'):
       '交接完成，战术和操作已接管，交流继续接收游戏信息。');
     const execution=this.currentExecution();
     if(execution?.dispatchRequested&&!execution.dispatched){
@@ -2986,8 +3053,14 @@ export class SessionSupervisor {
     this.active();if(this.phase!=='playing'||observation?.available!==true||observation.fresh!==true||
       observation.phase!=='victory_visible'||observation.run_ref!==this.runRef||!this.sameRun(observation)||
       !Number.isSafeInteger(observation.sequence)||observation.sequence<=this.phaseSequence)return bad('unverified_or_stale_native_phase');
+    return this.confirmNativeVictory(observation);
+  }
+  async confirmNativeVictory(observation){
+    this.outcomeRecovery=null;this.outcomeHandoffSource=null;
     this.invalidate();this.phaseSequence=observation.sequence;this.phase='victory_stopping';
+    const stopping=this.operationToken();
     await this.stamp('victory_stopping',{sequence:observation.sequence});
+    if(this.stopped||!this.current(stopping,['victory_stopping']))return bad('superseded_victory');
     this.generation=randomUUID();const token=this.operationToken();
     await this.game.hold({run_ref:this.runRef,generation:this.generation});
     if(!this.current(token,['victory_stopping']))return bad('superseded_victory');

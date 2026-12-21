@@ -60,11 +60,14 @@ the ASCII placement grid.
   for large/air units or visible buildings, 72px right/below or 200px left/above
   a fogged building's `last_seen_position`. These are not mandatory exclusion zones.
   `move_selected`, `move_minimap`, `attack_move_minimap` and `patrol_minimap` never snap.
-- Use `wait_until` only when something genuinely requires time. Give a short
-  top-level `purpose` explaining what you are waiting for and why, for later review.
-  Waiting blocks your next action while play continues. Attack alerts and threat
-  wake-ups are mandatory, even in an expected fight. Omit `wake_on_threat` or
-  use `true`. `false` is always rejected. `event_kinds` adds wake conditions.
+- Use `wait_until` only when something genuinely requires time. A top-level
+  `purpose` is optional. Waiting blocks your next action while play continues.
+  `wake_on_threat` defaults to `false`. Set it to `true` to wake on threats for this wait.
+  `event_kinds` wakes you on the events you choose, including named threats.
+  Automatic reports and attack alerts continue either way. Messages from Tactics
+  interrupt the wait. For an active chain or wait use `scapi_action_control`
+  to inspect it or request interruption. Check the original result and live mode.
+  `cancel_pending` is your choice when targeting or placing.
   The wait polls about every 200 ms (timeout_ms 250–30000, zero APM).
   Read `result.events` as an array. Check `status` and `triggered_by`.
 - `finish` ends the player session and requires a top-level `purpose`.

@@ -36,12 +36,15 @@ class OperatorWaitTests(unittest.TestCase):
             events=SimpleNamespace(read=lambda **kw: {'events': self.events, 'next_cursor': 1}))
         self.wait = dict(id='wait', op='wait_until', purpose='等矿', args={'timeout_ms': 30000})
 
-    def test_missing_or_format_only_purpose_never_runs_or_disarms(self):
+    def test_invalid_supplied_purpose_or_missing_finish_reason_never_runs_or_disarms(self):
         for op in ('wait_until', 'finish'):
             request = dict(op=op, args={'timeout_ms': 250} if op == 'wait_until' else {})
-            for value in ({}, *({'purpose': v} for v in (
+            samples = [{'purpose': v} for v in (
                     None, 1, False, [], {}, '', ' \r\n\t', '\u2063\n\ufeff', '\u3164',
-                    r'\r\n\n', r'\\n\t', r'\u2063\x0a', '\u200b\\n', '—'))):
+                    r'\r\n\n', r'\\n\t', r'\u2063\x0a', '\u200b\\n', '—')]
+            if op == 'finish':
+                samples.append({})
+            for value in samples:
                 with self.subTest(op=op, value=value):
                     result = self.s.request({**request, **value})
                     reason = 'wait_purpose_required' if op == 'wait_until' else 'finish_purpose_required'
@@ -53,12 +56,75 @@ class OperatorWaitTests(unittest.TestCase):
         self.s.runtime.suspend.assert_not_called()
         self.assertTrue(self.s._armed)
 
-    def test_no_opt_out_even_with_purpose_or_named_events(self):
-        for extra in ({}, {'event_kinds': ['own_under_attack']}, {'minerals_at_least': 1}):
-            args = dict(self.wait['args'], wake_on_threat=False, **extra)
-            result = self.s.request(dict(self.wait, args=args, purpose='Expected attack'))
-            self.assertEqual(result['reason'], 'threat_wake_required')
+    def test_alert_reaches_automatic_outbox_before_wait_returns(self):
+        import test_action_observation as actions
+        fixture = actions.WorkerTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        fixture.api.control_state = self.control
+        hit = dict(kind='own_under_attack', sequence=1, offscreen=True, location_alert=True,
+                   minimap_pixel={'x': 9, 'y': 7}, camera_target={'x': 120, 'y': 96})
+
+        def read(*, limit, cursor):
+            return dict(events=[hit] if cursor is None else [], next_cursor=1,
+                        last_sequence=1, has_more=False)
+
+        s = fixture.s
+        s.runtime.events = SimpleNamespace(head=lambda: {'last_sequence': 1}, read=read)
+        result = s.request(dict(op='wait_until', args=dict(timeout_ms=250, wake_on_threat=False)))
+        self.assertEqual(result['status'], 'timeout')
+        self.assertEqual(result['events'], [hit])
+        self.assertEqual([msg['type'] for msg in fixture.messages],
+                         ['information', 'response', 'delivery_complete'])
+        records = fixture.messages[0]['records']
+        self.assertEqual([ev for row in records if row['source'] == 'events'
+                          for ev in row['result']['events']], [hit])
+        self.assertEqual(s.outbox.cursor('events:run'), 1)
+        self.assertEqual(len(list(s.outbox.pending())), 1)
+        self.assertFalse(fixture.steps)
+
+    def test_opt_out_is_local_to_one_wait_and_keeps_events_until_timeout(self):
+        hit = {'sequence': 1, 'kind': 'own_under_attack'}
+        contact = {'sequence': 2, 'kind': 'enemy_in_view'}
+        pages = Mock(side_effect=[
+            {'events': [hit], 'next_cursor': 1},
+            {'events': [contact], 'next_cursor': 2},
+            {'events': [], 'next_cursor': 2},
+            {'events': [hit, contact, dict(hit, sequence=3)], 'next_cursor': 3}])
+        self.s.runtime.events.read = pages
+        now = 0.0
+
+        def advance(delay):
+            nonlocal now
+            now += delay
+
+        with patch('time.perf_counter', lambda: now), patch('time.sleep', advance):
+            result = self.s.request({'op': 'wait_until', 'args': {
+                'timeout_ms': 250, 'wake_on_threat': False}})
+            self.assertEqual((result['status'], result['elapsed_ms']), ('timeout', 250))
+            self.assertEqual(result['events'], [hit, contact])
             self.assertFalse(result['command_sent'] or result['automatic_retry'])
+            self.assertEqual([c.kwargs['cursor'] for c in pages.call_args_list], [None, 1, 2])
+            # A new wait reads from the public cursor. A private read never ACKs it.
+            result = self.s.request({'op': 'wait_until', 'args': {'timeout_ms': 250, 'wake_on_threat': True}})
+            self.assertEqual(result['triggered_by'], 'threat_event')
+            self.assertEqual(result['events'], [dict(hit, sequence=3)])
+            self.assertIsNone(pages.call_args.kwargs['cursor'])
+
+    def test_opt_out_keeps_named_threats_other_events_and_resource_conditions(self):
+        sequence = 0
+        for kind in ('own_under_attack', 'offscreen_enemy_contact', 'ui_error'):
+            args = dict(timeout_ms=250, wake_on_threat=False, event_kinds=[kind])
+            for reason in ({}, {'purpose': 'Expected attack'}):
+                sequence += 1
+                self.events[:] = [{'sequence': sequence, 'kind': kind}]
+                result = self.s.request({'op': 'wait_until', 'args': args, **reason})
+                self.assertEqual(result['triggered_by'], 'event_kind')
+                self.assertEqual(result['events'], self.events)
+        args = dict(timeout_ms=250, wake_on_threat=False, minerals_at_least=50)
+        self.assertEqual(self.s.request(dict(self.wait, args=args))['triggered_by'], 'minerals_at_least')
+
+    def test_wake_flag_is_boolean_and_wait_cannot_be_a_chain_step(self):
         for flag in (None, 0, 1, 'false', [], {}):
             args = dict(self.wait['args'], wake_on_threat=flag)
             self.assertEqual(self.s.request(dict(self.wait, args=args))['reason'],
@@ -69,12 +135,15 @@ class OperatorWaitTests(unittest.TestCase):
             _, error = self.s._validate_action_chain({'args': {'steps': [nested]}})
             self.assertEqual(error, 'unsupported_action_chain_step_op')
 
-    def test_attack_always_wakes_and_named_events_are_additive(self):
+    def test_threat_wake_is_opt_in_and_named_events_remain_additive(self):
+        sequence = 0
         for options in ({}, {'wake_on_threat': True}):
             args = dict(timeout_ms=250, event_kinds=['building_completed'], **options)
-            for kind, expected in [('own_under_attack', 'threat_event'), ('enemy_in_view', 'threat_event'),
+            threat = 'threat_event' if options else 'timeout'
+            for kind, expected in [('own_under_attack', threat), ('enemy_in_view', threat),
                                    ('building_completed', 'event_kind')]:
-                self.events[:] = [{'sequence': 1, 'kind': kind}]
+                sequence += 1
+                self.events[:] = [{'sequence': sequence, 'kind': kind}]
                 result = self.s.request(dict(self.wait, args=args, purpose='等'))
                 self.assertEqual(result['triggered_by'], expected)
                 self.assertEqual(result['events'], self.events)
@@ -127,7 +196,7 @@ class OperatorWaitTests(unittest.TestCase):
             {'status': 'observed', 'control': 'player'}])
         fixture.s.runtime.events = SimpleNamespace(read=Mock(return_value={
             'events': [{'sequence': 1, 'kind': 'own_under_attack'}], 'next_cursor': 1}))
-        result = fixture.s.request(self.wait)
+        result = fixture.s.request(dict(self.wait, args=dict(self.wait['args'], wake_on_threat=True)))
         self.assertEqual(result['triggered_by'], 'threat_event')
         self.assertEqual(fixture.api.control_state.call_count, 2)
         fixture.s.runtime.events = None
@@ -140,6 +209,17 @@ class OperatorWaitTests(unittest.TestCase):
         with patch('time.sleep', lambda delay: self.s._quiescing.set()):
             result = self.s.request(self.wait)
         self.assertEqual((result['status'], result['reason']), ('interrupted', 'host_session_quiescing'))
+
+    def test_opt_out_cannot_delay_pause_or_stop(self):
+        request = {'op': 'wait_until', 'args': {'timeout_ms': 30000, 'wake_on_threat': False}}
+        self.enqueue('observe')
+        self.s.session_control = Mock(return_value=dict(status='observed', paused=True))
+        self.assertEqual(self.s.request(request)['reason'], 'paused')
+        self.events[:] = [{'sequence': 1, 'kind': 'own_under_attack'}]
+        with patch('time.sleep', lambda delay: self.s._quiescing.set()):
+            result = self.s.request(request)
+        self.assertEqual((result['status'], result['reason']), ('interrupted', 'host_session_quiescing'))
+        self.assertEqual(result['events'], self.events)
 
     def test_reasoned_finish_reaches_session_end(self):
         def finish(request):

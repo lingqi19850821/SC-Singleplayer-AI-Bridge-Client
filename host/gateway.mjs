@@ -100,6 +100,23 @@ export function validateRequest(request){
       if(args.limit!==undefined&&(!Number.isSafeInteger(args.limit)||args.limit<1||args.limit>64))throw new Error('invalid page size');
       if(args.text_budget_bytes!==undefined&&(!Number.isSafeInteger(args.text_budget_bytes)||
         args.text_budget_bytes<1||args.text_budget_bytes>1048576))throw new Error('invalid experience text budget');break;
+    case 'role_scripts':{
+      if(!ROLES.includes(args.role))throw new Error('invalid role');
+      const uid=v=>typeof v==='string'&&/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(v);
+      if(args.operation==='list'){
+        keys(args,['role','operation','view','cursor','limit'],['role','operation','view']);
+        if(!['saved','calls','versions'].includes(args.view)||(args.cursor!==undefined&&!uid(args.cursor))||
+           (args.limit!==undefined&&(!Number.isSafeInteger(args.limit)||args.limit<1||args.limit>64)))
+          throw new Error('invalid script list');
+      }else{
+        keys(args,['role','operation','id','offset'],['role','operation']);
+        if(!['get','current'].includes(args.operation)||
+           ((args.operation==='get'||args.id!==undefined||args.offset!==undefined)&&!uid(args.id))||
+           (args.offset!==undefined&&(!Number.isSafeInteger(args.offset)||args.offset<0)))
+          throw new Error('invalid script query');
+      }
+      break;
+    }
     case 'communication_log':{
       if(args.newest_first!==true){page(args,100);break;}
       const {newest_first,known_sequences=[],...paging}=args;
@@ -182,10 +199,12 @@ export function attachGateway(peer,{client,hostSettings={},onTerminal=()=>{}}){
     }
     return client.communicationLog(args);
   }
+  const activity=()=>client.activitySession?{role_activity:{session_id:client.activitySession}}:{};
   const commands={
-    initialize:async()=>{await client.initialize(hostSettings.initialize??{});return {...status(),...await client.account(),
+    initialize:async()=>{await client.initialize(hostSettings.initialize??{});return {...status(),...await client.account(),...activity(),
       ...(client.store?.communicationIndex?{communication_log:{newest_first:true,communication_id:client.store.communicationId}}:{})};},
-    restart_session:()=>client.restartSession(),
+    restart_session:async()=>({...await client.restartSession(),...activity()}),
+    role_scripts:args=>client.roleScripts(args),
     login:()=>client.login({mode:'device_code'}),cancel_login:()=>client.cancelLogin(),account:()=>client.account(),models:()=>client.models(),
     status,start_roles:args=>client.startRoles(args),set_selection:args=>client.setSelection(args),
     set_knowledge_mode:args=>client.setKnowledgeMode(args),
@@ -218,7 +237,8 @@ export function attachGateway(peer,{client,hostSettings={},onTerminal=()=>{}}){
       if(!['initialize','restart_session','stop','close','status'].includes(request.op)&&!client.initialized)throw new Error('initialize first');
       const priority=['stop','close','cancel_login'].includes(request.op);
       if(pending.size>=16&&!priority)throw new Error('gateway busy; request was not executed');
-      activeKey=request.op==='communication_log'?request.op+':'+client.store?.communicationId:request.op;
+      activeKey=request.op==='communication_log'?request.op+':'+client.store?.communicationId:
+        request.op==='role_scripts'?request.op+':'+client.activitySession+':'+request.args.role:request.op;
       if(active.has(activeKey)&&request.op!=='send')throw new Error('same operation already pending');
       active.add(activeKey);
     }catch{send({id:typeof raw?.id==='string'||typeof raw?.id==='number'?raw.id:null,ok:false,
