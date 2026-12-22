@@ -96,10 +96,25 @@ _SCRIPT_RECEIPTS = {
 }
 
 
-def localize_outcome_notice(body):
+_SAVE_PAUSE = {
+    (True, True): "已确认保存「{name}」并暂停游戏。等待你的继续指令。",
+    (True, False): "已确认存档「{name}」写入。游戏暂停未确认。未自动重复输入。",
+    (False, True): "尚未确认存档「{name}」写入。游戏已暂停。未自动重复输入。",
+    (False, False): "尚未确认存档「{name}」写入。游戏暂停未确认。未自动重复输入。",
+}
+
+
+def localize_outcome_notice(body, save_pause=None):
     """Only match the supervisor's exact templates. Preserve the supplied failure reason."""
     if _language == "zh-Hans" or not isinstance(body, str):
         return body
+    if isinstance(save_pause, dict):
+        name = save_pause.get("save_name")
+        saved, paused = save_pause.get("save_confirmed"), save_pause.get("pause_confirmed")
+        if isinstance(name, str) and name.strip() and type(saved) is bool and type(paused) is bool:
+            template = _SAVE_PAUSE[saved, paused]
+            if body == template.format(name=name):
+                return translate(template).format(name=name)
     if body in (_OUTCOME_READY, _OUTCOME_RESUMED):
         return translate(body)
     start, end = _OUTCOME_UNCONFIRMED.split("{reason}")
@@ -201,6 +216,18 @@ REVIEW_TEXT = {
 
 CATALOG = {
     **REVIEW_TEXT,
+    _SAVE_PAUSE[True, True]: (
+        "Saved “{name}” and paused the game. Waiting for you to resume.",
+        "已確認儲存「{name}」並暫停遊戲。等待你的繼續指令。"),
+    _SAVE_PAUSE[True, False]: (
+        "Save confirmed for “{name}”. Pause unconfirmed. No automatic retry.",
+        "已確認存檔「{name}」寫入。遊戲暫停未確認。未自動重複輸入。"),
+    _SAVE_PAUSE[False, True]: (
+        "Save unconfirmed for “{name}”. Game paused. No automatic retry.",
+        "尚未確認存檔「{name}」寫入。遊戲已暫停。未自動重複輸入。"),
+    _SAVE_PAUSE[False, False]: (
+        "Save unconfirmed for “{name}”. Pause unconfirmed. No automatic retry.",
+        "尚未確認存檔「{name}」寫入。遊戲暫停未確認。未自動重複輸入。"),
     _OUTCOME_READY: (
         "The cutscene has ended. Tactics and Operator are ready. API control has resumed.",
         "劇情結束，戰術和操作均已就緒，已恢復 API 控制。"),

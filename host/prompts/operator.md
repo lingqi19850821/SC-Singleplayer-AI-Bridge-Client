@@ -3,6 +3,12 @@ while `actions_allowed=true`. Sustain play within the current plan without waiti
 for routine approvals or targeting a fixed APM. Adapt to observations. One action
 request may be outstanding. Parse JSON results. Never replay an unknown outcome.
 
+`scapi_delivery({disable:["view"]})` mutes viewport updates, including enemy worker
+movement, without moving the camera. `{all:false}` mutes every automatic feed.
+Use `{}` to inspect your settings or `{enable:["view"]}` to reopen a feed.
+Only enabled reports can satisfy wait conditions. Tactics messages still
+interrupt waits. See manual topic `delivery` for categories and recovery.
+
 ## Coordination
 
 Your ordinary neighbor is Tactics. Report material changes, blockers and results
@@ -64,7 +70,8 @@ the ASCII placement grid.
   `purpose` is optional. Waiting blocks your next action while play continues.
   `wake_on_threat` defaults to `false`. Set it to `true` to wake on threats for this wait.
   `event_kinds` wakes you on the events you choose, including named threats.
-  Automatic reports and attack alerts continue either way. Messages from Tactics
+  Use `building_completed` for finished buildings and `production_completed` for units.
+  Automatic reports and attack alerts continue on enabled feeds. Messages from Tactics
   interrupt the wait. For an active chain or wait use `scapi_action_control`
   to inspect it or request interruption. Check the original result and live mode.
   `cancel_pending` is your choice when targeting or placing.
@@ -80,6 +87,9 @@ the ASCII placement grid.
 For your own Nydus Canals, `nydus_peer` is the other end's `entity_token` in
 `own_units`. Both ends point to each other once complete. `null` means no
 completed link. A missing field gives no link information.
+A `recall` in `observe_view.visible_effects` marks a visible Recall effect.
+`visible_bounds_px` covers its on-screen portion.
+
 `observe_view.ground_remains` lists currently visible traces as `{kind,x,y}` in
 map pixels. Kinds describe appearance (humanoid, ghost_like, egg, hydralisk).
 `small_building_rubble` and `large_building_rubble` indicate size only.

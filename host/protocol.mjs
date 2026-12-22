@@ -2,6 +2,7 @@ import {readFileSync} from 'node:fs';
 import {ACTION_TOOL,CONTEXT_READY_TOOL,ACTIONS} from './codex_player_driver.mjs';
 import {REFERENCE_TOOL} from './player_reference.mjs';
 import {TACTICS_WAIT_TOOL} from './tactics_wait.mjs';
+import {DELIVERY_TOOL} from './role_delivery.mjs';
 import {SCRIPT_TOOL} from './script_library.mjs';
 import {WATCH_TOOL,INTERRUPT_TOOL} from './role_watch.mjs';
 
@@ -68,6 +69,9 @@ export const PLAYER_COMMAND_TOOL={type:'function',name:'scapi_player_command',
     goal_effect:{type:'string',enum:['preserve','replace'],default:'preserve'},
     notify_roles:{type:'array',items:{type:'string',enum:['tactics','operator']},uniqueItems:true,default:[]},
     notification_text:{type:'string',minLength:1},lifecycle_action:{type:'string',enum:['none','continue_episode','load_save','restart_mission']},allow_start:{type:'boolean',default:false},
+    save_and_pause:{type:'object',description:'Only for an explicit player request to save and remain paused. On the first execute bind the target save and quote the exact player words in evidence_text. Use save_confirmation on the final CU Save or approved overwrite click. Verify file and pause separately. Wait for a new explicit player resume.',
+      properties:{save_name:{type:'string',minLength:1},profile_name:{type:'string',minLength:1},
+        evidence_text:{type:'string',minLength:1}},required:['save_name','evidence_text'],additionalProperties:false},
     execution_id:{type:'string',minLength:1}},required:['command_request_id','source_text','decision'],additionalProperties:false}};
 const SAVE_CHECK_FIELDS={
   execution_id:{type:'string',minLength:1}, observation_id:{type:'string',minLength:1},
@@ -93,6 +97,7 @@ export const DEFEAT_RECOVERY_TOOL={type:'function',name:'scapi_defeat_recovery',
 export function roleTools(role){
   if(!ROLES.includes(role))throw new Error('unknown role');
   return [REFERENCE_TOOL,SEND_TOOL,EXPERIENCE_TOOL,API_FEEDBACK_TOOL,SCRIPT_TOOL,...(role==='interaction'?[SESSION_OBSERVATION_TOOL,PLAYER_INTENT_TOOL,PLAYER_COMMAND_TOOL,SAVE_CONTEXT_TOOL,TACTICAL_CHECKPOINT_TOOL]:[SESSION_READY_TOOL]),
+    ...(role==='interaction'?[]:[DELIVERY_TOOL]),
     ...(role==='tactics'?[DEFEAT_RECOVERY_TOOL,TACTICS_WAIT_TOOL,WATCH_TOOL]:[]),
     ...(role==='operator'?[WATCH_TOOL,INTERRUPT_TOOL]:[]),
     ...(role==='operator'?[{...ACTION_TOOL,description:'Submit one game action. The default return value is a JSON string. Parse it before reading its fields. Game information and learning arrive automatically. Look up unfamiliar operation syntax with scapi_reference; author experience through scapi_experience.',inputSchema:{...ACTION_TOOL.inputSchema,

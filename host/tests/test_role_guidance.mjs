@@ -61,12 +61,14 @@ test('thread creation carries compaction and learning rules without granting ano
     assert.doesNotMatch(text,/keep (?:other|non-tool) output empty or minimal/i);
     assert.match(text,/Both use tools for communication\. Only Interaction addresses the player\./);
     assert.match(text,/real-time strategy \(RTS\)/);
-    assert.match(text,/automatic game information and attack alerts stay on/i);
+    assert.match(text,/automatic game information and attack alerts stay on by default/i);
+    assert.match(text,/scapi_delivery.*turn off any or all automatic reports/i);
     assert.doesNotMatch(text,/never disable .*threat wake-ups/i);
     assert.match(text,/single-selected.*stable for two continuous seconds/);
     assert.match(text,/without explaining what an ability does/);
     assert.doesNotMatch(text,/One worker extracts|aligned_to_parent|design concrete experiments|experiment target|queue routine production|victim_entity_token/i);
     const has=name=>current.dynamicTools.some(t=>t.name===name);
+    assert.equal(has('scapi_delivery'),role!=='interaction');
     assert.equal(has('scapi_action'),role==='operator');
     assert.equal(has('scapi_role_ready'),role!=='operator');
     assert.equal(has('scapi_context_ready'),role==='operator');
@@ -86,7 +88,7 @@ test('Operator action schema, prompt and lookup separate optional waits from req
   }
   for(const source of [flatten(rolePrompt('operator')),manual('op','wait_until')]){
     assert.match(source,/wait_until.*purpose is optional/i);
-    assert.match(source,/named threats.*automatic reports and attack alerts continue/i);
+    assert.match(source,/named threats.*automatic reports and attack alerts continue on enabled feeds/i);
     assert.match(source,/events.*array/i);
   }
   assert.match(manual('op','finish'),/requires top-level purpose/i);
@@ -218,4 +220,26 @@ test('Operator alone sees individual offscreen enemy contact identity, with no i
     assert.ok(!JSON.stringify(inputs[role]).includes(contact.entity_token));
   }
   assert.equal(client.tacticsDigest.visibleLosses,null);
+});
+
+test('Recall guidance describes the visible effect and the role observation fields only',()=>{
+  const operator=flatten(rolePrompt('operator'));
+  const tactics=flatten(rolePrompt('tactics'));
+  const fields=manual('topic','automatically-supplied-fields');
+  function section(text,from,to){
+    const start=text.indexOf(from),end=text.indexOf(to,start+from.length);
+    assert.ok(start>=0&&end>start,from);
+    return text.slice(start,end);
+  }
+  const op=section(operator,'A recall in observe_view.visible_effects','observe_view.ground_remains');
+  const tac=section(tactics,'visible_recall.count','viewport_interceptors.groups');
+  const info=section(fields,'observe_view.visible_effects lists','projectile:');
+  const status=section(fields,'visible_recall gives','building_appearance can');
+  assert.match(op,/visible_bounds_px/);
+  assert.match(info,/recall/i);
+  assert.match(tac,/recent_spell_sightings/);
+  assert.match(status,/observed_tick_ms/);
+  for(const entry of [op,tac,info,status]){
+    assert.doesNotMatch(entry,/\b(?:caster|allegiance|side|source|direction|destination|transported|teleport|cast|arrival|departure)\b|either end/i);
+  }
 });

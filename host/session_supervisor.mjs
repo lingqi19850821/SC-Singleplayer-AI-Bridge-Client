@@ -247,6 +247,17 @@ export class SessionSupervisor {
     return this.playerMenu?.returning===true&&this.playerMenuOwnsCu()&&
       this.executionOwnsCu()&&this.execution.source===source;
   }
+  // Record the actual load handoff before a new player command retires its
+  // challenge and execution. A handoff phase alone is never a menu grant.
+  loadMenuHandoff(){
+    const load=this.currentExecution(),ch=this.challenge;
+    if(!load||!ch||ch.stage!=='handoff'||ch.finishing||this.hasTips||
+        (this.health?.menu_open!==true&&this.health?.handoff_pause_owned!==true)||
+        (load.tactical_action!=='load'&&load.lifecycle_action!=='load_save')||
+        ch.playerSource!==load.source||!this.isCheckpointHandoff(load.source)||
+        !this.observedExecution(load)||!this.challengeCurrent(ch,['handoff_ready']))return null;
+    return {generation:ch.generation,run_ref:ch.run,episodeId:this.episodeId,cuGeneration:this.cuGeneration};
+  }
   async observeFrozenMenu(menu,current){
     const state=await this.game.observePlayerControl({run_ref:menu.run_ref,generation:menu.generation,guard:current});
     if(!current()||state?.status!=='observed'||state.generation!==menu.generation||
@@ -1074,6 +1085,7 @@ export class SessionSupervisor {
     }
     const event=args.event;let openingRecord=null;
     const menu=this.playerMenu;
+    if(execution.save_and_pause)return bad('save_pause_requires_new_player_resume');
     if(menu?.executionId===execution.id&&(menu.resuming||event==='playing_observed')){
       const current=()=>this.phase==='player_control'&&this.playerMenu===menu&&
         this.playerMenuOwnsCu()&&this.currentExecution(execution.id)===execution&&!menu.suspended&&!menu.returning;
@@ -1441,7 +1453,8 @@ export class SessionSupervisor {
     const task=this.currentExecution();
     const playerTask=!observationOnly&&!source.kind&&task?.source===source&&task.lifecycle_action==='none'&&
       !task.allow_start&&this.runRef&&this.health?.session&&this.game.observePlayerControl;
-    const trackMenu=playerTask&&(this.phase==='playing'||previousMenu);
+    const transfer=playerTask&&this.phase==='handoff_ready'&&task.loadMenuHandoff;
+    const trackMenu=playerTask&&(this.phase==='playing'||previousMenu||transfer);
     const reopenMenu=!!previousMenu?.suspended;
     const previousFault=this.faultTask;
     const previousPreparation=this.preparationTask;
@@ -1458,7 +1471,7 @@ export class SessionSupervisor {
     const token=this.operationToken();
     const current=()=>this.currentPlayerSource(source)&&this.current(token,['player_control'])&&
       (!menu||this.playerMenu===menu);
-    let cuAttempted=false;
+    let cuAttempted=!!transfer;
     try{
       // Finish a protection operation already in flight before changing owner.
       // Its continuation is generation-checked and cannot release the new CU.
@@ -1466,6 +1479,18 @@ export class SessionSupervisor {
       if(!current())return bad('superseded_player_command');
       if(previousPreparation)await previousPreparation;
       if(!current())return bad('superseded_player_command');
+      if(transfer){
+        // Freeze clears the worker's ownership record. Verify the *old*
+        // generation immediately beforehand, without initiating another hold.
+        const held=await this.game.inspectHandoff({run_ref:transfer.run_ref,generation:transfer.generation,guard:current});
+        if(!current())return bad('superseded_player_command');
+        if(!this.validHealth(held)||!this.sameRun(held)||held.generation!==transfer.generation||
+            this.episodeId!==transfer.episodeId||this.cuGeneration!==transfer.cuGeneration||
+            held.handoff_held!==true||held.handoff_pause_owned!==true||held.menu_open!==true||
+            held.paused!==true||held.control!=='paused'||held.actions_armed!==false||held.gameplay_allowed!==false||
+            held.role_protection_blocked!==false||held.compaction_blocked!==false||
+            this.game.operatorCompactionActive?.())throw new Error('load_menu_ownership_unconfirmed');
+      }
       if(this.runRef){
         if(typeof this.game.freeze!=='function')throw new Error('api_freeze_unavailable');
         const freeze=await this.game.freeze({run_ref:this.runRef,generation:this.generation});
@@ -1479,19 +1504,23 @@ export class SessionSupervisor {
             throw new Error('player_menu_identity_changed');
           const observed=await this.observeFrozenMenu(menu,current);
           if(!current()||this.playerMenu!==menu)return bad('superseded_player_command');
-          if(observed.menu_open===true&&!previousMenu)throw new Error('unowned_game_menu');
-          menu.resuming=!!previousMenu&&observed.menu_open===true&&observed.paused===true;
-          if(reopenMenu&&!menu.resuming)throw new Error('player_menu_protection_unconfirmed');
-        }else if(previousMenu)throw new Error('player_menu_ownership_unconfirmed');
+          if(transfer&&(observed.menu_open!==true||observed.paused!==true||observed.control!=='paused'))
+            throw new Error('load_menu_ownership_unconfirmed');
+          if(observed.menu_open===true&&!previousMenu&&!transfer)throw new Error('unowned_game_menu');
+          menu.resuming=!!previousMenu&&!task.save_and_pause&&observed.menu_open===true&&observed.paused===true;
+          if(reopenMenu&&!menu.resuming&&!(task.save_and_pause&&observed.menu_open===true&&observed.paused===true))
+            throw new Error('player_menu_protection_unconfirmed');
+        }else if(previousMenu||transfer)throw new Error('player_menu_ownership_unconfirmed');
         else menu=this.playerMenu=null;
       }
+      if(task?.save_and_pause&&!menu)throw new Error('save_pause_requires_frozen_game');
       const previousRelease=this.cuReleaseTask;
       if(previousRelease)try{await previousRelease;}catch{}
       if(!current())return bad('superseded_player_command');
       let state=await this.cu.status();
       if(!current())return bad('superseded_player_command');
-      if(previousMenu&&!reopenMenu&&(state.state!=='ready'||state.admission!==true||
-        state.episodeId!==this.episodeId||state.generation!==previousMenu.cuGeneration))
+      if((previousMenu||transfer)&&!reopenMenu&&(state.state!=='ready'||state.admission!==true||
+        state.episodeId!==this.episodeId||state.generation!==(previousMenu??transfer).cuGeneration))
         throw new Error('player_menu_cu_changed');
       let previousImageId=(state.lastImageReceipt??state.lastObservation??state.last_observation)?.id??null;
       if(state.state==='cleanup_failed'){
@@ -1504,7 +1533,8 @@ export class SessionSupervisor {
       // fresh outcome evidence for this execution.
       if(this.currentExecution())this.execution.previousImageId=previousImageId;
       cuAttempted=true;
-      const enabled=await this.cu.enable({phase:'player_control',episodeId:this.episodeId,reason:'explicit_player_command'});
+      const enabled=await this.cu.enable({phase:'player_control',episodeId:this.episodeId,reason:'explicit_player_command',
+        ...(task?.save_and_pause?{savePauseId:task.id,savePauseName:task.save_and_pause.save_name}:{})});
       if(!current()){
         await this.releaseCu({phase:this.stopped?'stopped':this.phase,episodeId:this.episodeId,reason:'superseded_player_command'});
         return bad('superseded_player_command');
@@ -1512,6 +1542,7 @@ export class SessionSupervisor {
       this.cuGeneration=enabled.generation;
       if(enabled.state!=='ready'||enabled.admission!==true||!Number.isSafeInteger(enabled.generation)||enabled.generation<=0)
         throw new Error(enabled.failedReason??'cu_runtime_not_ready');
+      if(task?.save_and_pause&&enabled.savePauseId!==task.id)throw new Error('save_pause_grant_unavailable');
       this.playerControl.ready=true;
       if(this.playerMenu)this.playerMenu.cuGeneration=this.cuGeneration;
       await this.stamp('player_control_authorized',{...this.playerControl,cu_generation:this.cuGeneration});
@@ -1525,8 +1556,11 @@ export class SessionSupervisor {
         return {status:'waiting_for_operator_compaction',...this.executionPublic(),session:this.status()};
       }
       return {status:'control_authorized',executor:'interaction',control:'computer_use',cu_generation:this.cuGeneration,
+        ...(task?.save_and_pause?{save_and_pause:{save_name:task.save_and_pause.save_name,
+          profile_name:task.save_and_pause.profile_name}}:{}),
         ...this.executionPublic(),session:this.status(),instruction:observationOnly?
           '玩家已要求查看画面，CU已启动。现在实际调用原版CU查看并报告本次结果；本请求只授权观察。':
+          task?.save_and_pause?'保存并保持暂停。核对新图，在 Save 或确认覆盖的单击中传入 save_confirmation。等待同一次点击的写盘与暂停回执，核对画面后用 record_save 记录上下文。不要重放输入或自行继续。':
           '玩家明确命令已接通，交流现在使用原版CU实际执行task_text中的任务。先取得当前画面，按授权操作；阶段不是拒绝理由。工具回执不是任务完成证明。'};
     }catch(error){
       if(!current())return bad('superseded_player_command');
@@ -1550,7 +1584,7 @@ export class SessionSupervisor {
     if(role!=='interaction')return bad('interaction_player_command_only');
     if(this.stopped)return bad('session_stopped');
     const fields=['command_request_id','source_text','decision','control','executor','execution_id',
-      'task_text','goal_effect','notify_roles','notification_text','allow_start','lifecycle_action'];
+      'task_text','goal_effect','notify_roles','notification_text','allow_start','lifecycle_action','save_and_pause'];
     if(!args||Object.keys(args).some(key=>!fields.includes(key))||!['execute','withhold'].includes(args.decision))return bad('invalid_player_command');
     const continuing=args.execution_id!==undefined;
     const supersededOutcome=!continuing?(this.outcomeProbe??this.outcomeRecovery):null;
@@ -1572,6 +1606,7 @@ export class SessionSupervisor {
     }
     if(args.decision==='execute'&&args.control==='api'&&this.phase==='player_control'){
       const menu=this.playerMenu;
+      if(this.currentExecution()?.save_and_pause)return bad('save_pause_requires_new_player_resume');
       if(this.playerControl?.ready===false&&execution?.cuFreeze)return bad('player_control_not_ready');
       if(menu){
         if(menu.resuming||!this.playerMenuOwnsCu())return bad('player_menu_playing_observation_required');
@@ -1587,7 +1622,7 @@ export class SessionSupervisor {
       if(this.currentDefeatRecovery()?.playerLoad)return bad('player_load_crossing_defeat');
       if(execution.lifecycle_action==='restart_mission')return bad('restart_mission_handoff_is_host_owned');
       if(this.pendingRestartAfterPlayerLoad(execution))return bad('restart_mission_pending_after_load');
-      const unchanged=!['task_text','goal_effect','notify_roles','notification_text','allow_start','lifecycle_action'].some(
+      const unchanged=!['task_text','goal_effect','notify_roles','notification_text','allow_start','lifecycle_action','save_and_pause'].some(
         key=>Object.hasOwn(args,key)&&JSON.stringify(args[key])!==JSON.stringify(execution[key]));
       const cuToApi=args.control==='api'&&execution.initialControl==='computer_use'&&!execution.apiRequested;
       const apiToCu=args.control==='computer_use'&&args.executor==='interaction'&&
@@ -1610,6 +1645,24 @@ export class SessionSupervisor {
         notify_roles.length&&!nonempty(args.notification_text))return bad('invalid_player_command_metadata');
       if(lifecycle_action==='load_save'&&(args.control!=='computer_use'||args.executor!=='interaction'||allow_start))
         return bad('load_save_requires_cu_interaction');
+      const pause=args.save_and_pause;
+      const binding=this.currentExecution();
+      if(pause&&this.phase==='binding'&&this.playerControlTask&&this.observedExecution(binding)&&
+          (binding.tactical_action==='load'||binding.lifecycle_action==='load_save')){
+        await this.playerControlTask;
+        if(!this.currentPlayerSource(source)||this.currentExecution()!==binding||source.consumed)
+          return bad('superseded_player_command');
+      }
+      const transfer=args.control==='computer_use'&&lifecycle_action==='none'&&this.loadMenuHandoff();
+      if(pause!==undefined&&(!pause||typeof pause!=='object'||Array.isArray(pause)||
+          Object.keys(pause).some(key=>!['save_name','profile_name','evidence_text'].includes(key))||
+          !nonempty(pause.save_name)||!nonempty(pause.save_name.trim().replace(/\.sng$/i,''))||
+          (pause.profile_name!==undefined&&!nonempty(pause.profile_name))||!nonempty(pause.evidence_text)||
+          !source.message.includes(pause.evidence_text)||allow_start||source.startConfirmation||
+          lifecycle_action!=='none'||!this.runRef||!this.health?.session||
+          !(args.control==='computer_use'&&args.executor==='interaction'||args.control==='api'&&args.executor==='tactics')||
+          !(this.phase==='playing'||transfer||this.phase==='player_control'&&this.playerMenuOwnsCu())))
+        return bad('invalid_save_pause_request');
       const load=this.currentObservedPlayerLoad();
       if(load&&args.control==='computer_use'&&args.executor==='interaction'&&args.lifecycle_action==null&&
         (this.inLoadHandoff()||source.loadHandoffId===load.id))
@@ -1669,6 +1722,7 @@ export class SessionSupervisor {
       source.consumed=true;
       execution={id:randomUUID(),source,task_text:args.task_text,goal_effect,notify_roles:[...notify_roles],
         notification_text:args.notification_text??'',allow_start,lifecycle_action,initialControl:args.control,executor:args.executor,
+        ...(transfer?{loadMenuHandoff:transfer}:{}),...(pause?{save_and_pause:{...pause}}:{}),
         apiRequested:args.control==='api',dispatchRequested:args.control==='api',dispatched:false};
       if(lifecycle_action==='restart_mission')execution.restart=this.missionRestartEvidence('player');
       const directive={control:args.control,executor:args.executor,...this.executionPublic(execution),

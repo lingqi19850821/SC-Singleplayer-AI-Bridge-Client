@@ -42,6 +42,31 @@ class CaptureHistory(unittest.TestCase):
         cu.capture_game_frame = lambda target: FRAME
         return cu
 
+    def test_save_pause_click_and_f10_must_target_the_same_exact_process(self):
+        cu = self.load()
+        target = {"pid": 7, "creation_time_filetime": 133969114204560347}
+        cu._require_unique_game = lambda: target
+        expected = {"pid": 7, "process_creation": "133969114204560347"}
+        click = {"x": 100, "y": 200, "expected_target": expected}
+        key = {"key": "f10", "expected_target": expected}
+        with patch.object(cu, "send_key_safe", return_value={"status": "sent"}) as send, \
+             patch.object(cu, "click_logical", return_value={"status": "clicked"}) as press:
+            self.assertEqual(cu._tool_click(click)[0]["status"], "clicked")
+            self.assertEqual(cu._tool_key(key)[0]["status"], "sent")
+            send.assert_called_once_with(target, 0x79, close_ime=True, shift=False)
+            target["creation_time_filetime"] += 1
+            for method, args in [(cu._tool_click, click), (cu._tool_key, key)]:
+                with self.assertRaisesRegex(RuntimeError, "save_pause_game_identity_changed"):
+                    method(args)
+            with self.assertRaisesRegex(ValueError, "requires_host_grant"):
+                cu._tool_click({"x": 1, "y": 1, "save_confirmation": {}})
+            self.assertEqual(press.call_count, 1)
+            self.assertEqual(send.call_count, 1)
+            self.assertEqual(cu._tool_key({"key": "enter"})[0]["status"], "sent")
+        schema = next(row for row in cu.visible_tools() if row["name"] == "starcraft_click")["inputSchema"]
+        self.assertIn("save_confirmation", schema["properties"])
+        self.assertNotIn("expected_target", schema["properties"])
+
     @staticmethod
     def seed(root):
         root.mkdir(parents=True)

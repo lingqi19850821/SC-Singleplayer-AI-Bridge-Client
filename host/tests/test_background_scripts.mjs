@@ -63,9 +63,88 @@ test('both playing roles can watch, only Operator can interrupt its one outstand
   for(const role of ROLES){
     const available=roleTools(role).map(tool=>tool.name);
     assert.equal(available.includes('scapi_watch'),role!=='interaction');
+    assert.equal(available.includes('scapi_delivery'),role!=='interaction');
     assert.equal(available.includes('scapi_action_control'),role==='operator');
   }
   assert.equal(readPlayerReference({mode:'topic',query:'background-scripts'}).status,'ok');
+});
+
+test('scapi_delivery is caller-bound and rejects invalid settings atomically',async t=>{
+  const {call,c}=setup(t);
+  const configure=(args,role='operator',turn)=>call(role,'scapi_delivery',args,turn);
+  assert.equal((await configure({},'interaction')).reason,'role_tool_not_allowed');
+  assert.equal((await configure({all:false},'operator','old')).reason,'delivery_context_changed');
+  const defaults=await configure({});
+  assert.deepEqual(defaults.disabled,[]);
+  for(const args of [{all:0},{all:null},{disable:'view'},{all:false,role:'tactics'},
+    {all:false,enable:['invented']},{enable:['view'],disable:['view']},{enable:[null]}]){
+    assert.equal((await configure(args)).status,'rejected');
+    assert.deepEqual(await configure({}),defaults);
+  }
+  const selected=await configure({all:false,enable:['resources']});
+  assert.deepEqual(selected.enabled,['resources']);
+  assert.deepEqual(await configure({disable:['view']}),selected);
+  assert.deepEqual(await configure({},'tactics'),defaults);
+  c.stopped=true;
+  assert.equal((await configure({all:true})).status,'rejected');
+  assert.deepEqual(c.operator.delivery.settings(),selected);
+});
+
+test('both roles muted: no model turn or watch from game traffic, worker ACK, both peers wake',async t=>{
+  const {c,call,inputs,give,wire,until,action,plan,reply}=setup(t);
+  const send=(id,records)=>give({type:'information',delivery_id:String(id),run_ref:'game',records});
+  const money=n=>({source:'resources',update:'replace',result:{status:'observed',minerals:n}});
+  send(1,[money(10)]);
+  await until(()=>wire.length===1);
+  await c.roles.tactics.tail;
+  for(const role of ['operator','tactics'])assert.deepEqual((await call(role,'scapi_delivery',{all:false})).enabled,[]);
+  const history=inputs.length;
+  const wait=call('tactics','scapi_wait_for_update',{minerals_at_least:20,wake_on_threat:true});
+  const observer=call('operator','scapi_watch',{sources:['resources']});
+  const pending=action('wait_until',{timeout_ms:30000,minerals_at_least:20,wake_on_threat:true,
+    event_kinds:['building_completed','future_alert']});
+  await until(()=>wire.length===2);
+  assert.deepEqual(wire[1].args,{timeout_ms:30000,wake_on_threat:false,event_kinds:[]});
+  send(2,[money(80),{source:'events',update:'append',result:{events:[
+    {kind:'enemy_in_view',sequence:1},{kind:'visible_death',sequence:2,relation:'own',category:'unit'},
+    {kind:'own_under_attack',sequence:3,location_alert:true,offscreen:true,camera_target:{x:5,y:7},
+      minimap_pixel:{x:3,y:1}}]}},{source:'future',update:'replace',result:{detail:'never publish'}}]);
+  await until(()=>wire.length===3);
+  await c.roles.tactics.tail;
+  assert.deepEqual(wire[2],{type:'delivery_ack',delivery_id:'2'});
+  assert.equal(inputs.length,history);
+  assert.equal(c.watch.pending.size,1);
+  assert.ok(c.roles.tactics.tacticsWait.active);
+  await plan();
+  await until(()=>wire.length===4);
+  assert.equal(wire[3].args.reason,'role_message');
+  give({type:'interrupt_action_result',id:wire[3].id,result:{status:'accepted'}});
+  reply(wire[1],{status:'interrupted',reason:'role_message',resources:{minerals:80},
+    events:[{kind:'visible_death',unit:'hidden'}],state:{control:'player'}},
+    {revision:41,units:{fresh:true,result:{name:'hidden'}}});
+  const response=await pending;
+  assert.equal(response.result.reason,'role_message');
+  assert.doesNotMatch(JSON.stringify(response),/hidden|minerals|visible_death|control/);
+  assert.equal((await observer).triggered_by,'role_message');
+  await c.route('operator',{to:'tactics',text:'received',kind:'feedback'});
+  assert.equal((await wait).triggered_by,'role_message');
+  await c.roles.tactics.tail;
+  assert.deepEqual(inputs.slice(history).flatMap(item=>item[2].map(m=>[item[1],m.type,m.text])),
+    [['operator','role_message','rally'],['tactics','role_message','received']]);
+});
+
+test('disabling a live wait condition interrupts that wait but leaves other conditions alone',async t=>{
+  const {call,action,wire,until,give,reply}=setup(t);
+  const waiting=action('wait_until',{timeout_ms:15000,gas_at_least:100});
+  await until(()=>wire.length===1);
+  await call('operator','scapi_delivery',{disable:['view']});
+  assert.equal(wire.length,1);
+  await call('operator','scapi_delivery',{disable:['resources']});
+  await until(()=>wire.length===2);
+  assert.equal(wire[1].args.reason,'operator_interrupt');
+  give({type:'interrupt_action_result',id:wire[1].id,result:{status:'accepted'}});
+  reply(wire[0],{status:'interrupted',reason:'operator_interrupt',resources:{gas:151}});
+  assert.deepEqual((await waiting).result,{status:'interrupted',reason:'operator_interrupt'});
 });
 
 test('a message during a published wait interrupts by transport id without replay or spoofed receipt',async t=>{
@@ -157,4 +236,45 @@ test('background watch is interrupted by peer messages and invalidated on turn o
   c.session.episodeId='new';c.watch.check();
   assert.equal((await d).status,'interrupted');
   assert.equal(c.watch.pending.size,0);
+});
+
+test('Operator watch accepts the construction alias without renaming or duplicating the public event',async t=>{
+  const {call,give}=setup(t);
+  const watch=call('operator','scapi_watch',{event_kinds:['construction_completed'],timeout_ms:500});
+  const done={kind:'building_completed',sequence:734,building_name:'Zerg Hatchery'};
+  give({type:'information',run_ref:'game',delivery_id:'18',records:[{source:'events',update:'append',
+    result:{events:[done,{kind:'production_completed',sequence:735}]}}]});
+  const result=await watch;
+  assert.equal(result.status,'woken');
+  assert.deepEqual(result.records[0].result.events,[done]);
+});
+
+test('Recall in the legal view reaches Operator, a Tactics count and no Interaction, then clears',async t=>{
+  const {c,call,give,wire,until,base,inputs}=setup(t);
+  let now=0;c.tacticsDigest.now=()=>now;
+  const pulse={kind:'recall',visible_bounds_px:{left:32,top:64,right:34,bottom:65}};
+  const records=[
+    {source:'observe_view',update:'replace',result:{status:'observed',observed_tick_ms:317,
+      units:{},visible_effects:[pulse,pulse,{...pulse,kind:'psionic_storm'},{...pulse,kind:'dark_swarm'}]}},
+    {source:'observe_view',update:'patch',result:{set:{'/visible_effects':[]},remove:[]}},
+  ];
+  const send=async(record,id)=>{
+    give({type:'information',run_ref:'game',delivery_id:id,records:[record]});
+    await until(()=>wire.some(x=>x.type==='delivery_ack'&&x.delivery_id===id));
+    give({type:'delivery_acked',delivery_id:id});
+    await base.deliveryTail;await c.roles.tactics.tail;await c.roles.interaction.tail;
+  };
+  const operator=call('operator','scapi_watch',{sources:['observe_view'],timeout_ms:1000});
+  const tactics=call('tactics','scapi_watch',{sources:['tactics_macro_digest'],timeout_ms:1000});
+  await send(records[0],'231');
+  const seen=(await operator).records[0],digest=(await tactics).records[0];
+  assert.deepEqual(seen.result.visible_effects,records[0].result.visible_effects);
+  assert.deepEqual(digest.result.visible_recall,{observed_tick_ms:317,count:2});
+  assert.doesNotMatch(JSON.stringify(digest),/visible_bounds_px|caster|destination/);
+  now=4100;await send(records[1],'232');
+  assert.equal(inputs.some(([,role])=>role==='interaction'),false);
+  assert.equal(c.roles.tactics.information.states.get('tactics_macro_digest').visible_recall,undefined);
+  assert.equal(JSON.stringify(inputs.filter(([,role])=>role==='operator')).includes('"/visible_effects":[]'),true);
+  assert.deepEqual(wire.map(row=>row.delivery_id),['231','232']);
+  assert.equal(c.actionSeq,0);
 });

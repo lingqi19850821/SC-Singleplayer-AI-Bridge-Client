@@ -81,7 +81,7 @@ Ordinary conversation stays with Interaction. Say explicitly when to relay a mes
 
 ### 5. Pause, resume or end a session
 
-**Beta 7.** Saving can close the menu and let the battle run before Interaction pauses again. Check the menu and mission timer. See [known issues](../README.md#known-issues) for resume delays and missing script receipts.
+**Save and pause.** Say explicitly if you want the game to stay paused after saving. Check the save and pause confirmations separately. The battle may advance briefly before the Game Menu opens. Wait for the menu and a stopped timer. See [known issues](../README.md#known-issues) for the limits of spell reports and script history.
 
 | Your goal | What to do |
 |---|---|
@@ -210,7 +210,7 @@ Operator and Tactics may use background scripts and choose their own wake condit
 
 ### 5. 暂停、继续和结束会话
 
-**Beta 7 提醒。** 存档后菜单可能关闭，战斗会持续到交流组再次暂停。请核对菜单和任务倒计时。继续游戏的延迟和脚本回执缺失见[已知问题](../README.md#known-issues-zh-hans)。
+**存档并暂停。** 如果希望保存后保持暂停，请在指令中说清楚，并分别核对存档和暂停结果。Game Menu 打开前战斗可能短暂继续，请确认菜单已打开、倒计时已停止。技能反馈和脚本记录的限制见[已知问题](../README.md#known-issues-zh-hans)。
 
 | 想做什么 | 如何操作 |
 |---|---|
@@ -339,7 +339,7 @@ Operator and Tactics may use background scripts and choose their own wake condit
 
 ### 5. 暫停、繼續和結束工作階段
 
-**Beta 7 提醒。** 存檔後選單可能關閉，戰鬥會持續到交流組再次暫停。請核對選單和任務倒數。繼續遊戲的延遲和腳本回執缺失請見[已知問題](../README.md#known-issues-zh-hant)。
+**存檔並暫停。** 如果希望儲存後保持暫停，請在指令中說清楚，並分別核對存檔和暫停結果。Game Menu 開啟前戰鬥可能短暫繼續，請確認選單已開啟、倒數已停止。技能回報和腳本記錄的限制請見[已知問題](../README.md#known-issues-zh-hant)。
 
 | 想做什麼 | 如何操作 |
 |---|---|

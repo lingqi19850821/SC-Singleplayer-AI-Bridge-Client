@@ -3023,7 +3023,10 @@ class PlayerSession:
             'minerals_at_least': args.get('minerals_at_least'),
             'gas_at_least': args.get('gas_at_least'),
             'supply_available_at_least': args.get('supply_available_at_least'),
-            'event_kinds': frozenset(event_kinds) if event_kinds else frozenset(),
+            # Historical scripts used this spelling. Only normalize subscriptions.
+            'event_kinds': frozenset(
+                'building_completed' if kind == 'construction_completed' else kind
+                for kind in (event_kinds or ())),
             'wake_on_threat': wake_on_threat,
         }, None
 

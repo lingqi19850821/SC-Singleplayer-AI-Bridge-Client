@@ -111,6 +111,15 @@ class OperatorWaitTests(unittest.TestCase):
             self.assertEqual(result['events'], [dict(hit, sequence=3)])
             self.assertIsNone(pages.call_args.kwargs['cursor'])
 
+    def test_building_wait_accepts_old_script_spelling_and_preserves_public_event(self):
+        for i, names in enumerate((['construction_completed'], ['building_completed'],
+                                   ['construction_completed', 'building_completed']), 734):
+            self.events[:] = [dict(sequence=i, kind='building_completed', building_name='Zerg Hatchery')]
+            result = self.s.request({'op': 'wait_until', 'args': {'timeout_ms': 250, 'event_kinds': names}})
+            self.assertEqual(result['triggered_by'], 'event_kind')
+            self.assertEqual(result['events'], self.events)
+            self.assertFalse(result['command_sent'])
+
     def test_opt_out_keeps_named_threats_other_events_and_resource_conditions(self):
         sequence = 0
         for kind in ('own_under_attack', 'offscreen_enemy_contact', 'ui_error'):

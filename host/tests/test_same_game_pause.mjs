@@ -6,6 +6,8 @@ import {setImmediate as settle} from 'node:timers/promises';
 import test from 'node:test';
 import {rolePrompt, roleTools} from '../protocol.mjs';
 import {ThreeRoleClient, SerializedTransport} from '../coordinator.mjs';
+import {ComputerUseLifecycle, createPrivateLifecycleControl, connectLifecycleControl, NATIVE_CU_TOOLS}
+  from '../computer_use_lifecycle.mjs';
 
 const run = 'current:1';
 const identity = {pid: 111, process_creation: '133969114204560347', epoch: 1};
@@ -13,7 +15,7 @@ const readyArgs = ch => ({challenge_id: ch.id, generation: ch.generation, run_re
 
 // Real Host tool routing, Operator driver, save-context store and supervisor.
 // Only the game, CU, model deliveries and outer RPC are test doubles.
-async function fixture(t) {
+async function fixture(t, lifecycle = null) {
   const root = await mkdtemp(join(tmpdir(), 'scapi-menu-resume-'));
   t.after(() => rm(root, {recursive: true, force: true}));
   const saves = join(root, 'saves'), profile = join(saves, 'Pilot');
@@ -21,7 +23,7 @@ async function fixture(t) {
   let image = 0, call = 0;
   const calls = new Map(), actions = [], trace = [];
   const messages = {interaction: [], operator: [], tactics: []};
-  const cu = {
+  const cu = lifecycle ?? {
     generation: 0, state: 'released', admission: false,
     async enable({episodeId, phase}) {
       // Production reuses the CU generation and last image while admission is open.
@@ -45,7 +47,9 @@ async function fixture(t) {
         capture_generation: this.capture_generation, control: this.menu ? 'paused' : 'player',
         paused: this.menu, menu_open: this.menu, handoff_pause_owned: this.owned,
         api_healthy: true, capture_healthy: true, startup_complete: true, information_pending: false,
-        role_protection_blocked: this.protected, actions_armed: this.armed,
+        role_protection_blocked: this.protected, actions_armed: this.armed, compaction_blocked: false,
+        visible_phase: {available: true, fresh: true, phase: this.menu ? 'paused' : 'playing'},
+        menu_state: {active: true, control: this.menu ? 'paused' : 'player', paused: this.menu, menu_open: this.menu},
         gameplay_allowed: this.armed, handoff_held: !this.armed};
     },
     async sessionControl({phase, generation, run_ref}) {
@@ -75,7 +79,7 @@ async function fixture(t) {
       if (phase === 'health') return {...this.state(), generation};
       assert.equal(phase, 'release');
       assert.equal(generation, this.held);
-      assert.equal(cu.admission, false);
+      assert.equal((await cu.status()).admission, false);
       assert.equal(this.protected, false);
       assert.ok(!this.menu || this.owned, 'never close a player or external menu');
       this.armed = true;
@@ -265,6 +269,356 @@ test('a direct save that did not request a continuing pause retains the existing
   await h.ready();
   assert.equal(h.s.phase, 'playing');
   assert.equal((await h.action()).result.status, 'applied');
+});
+
+async function loadHandoff(h, tactical = true) {
+  const {s, game} = h;
+  s.game.endEpisode = async () => ({native_cleanup_verified: true, worker_exit_verified: true});
+  const load = tactical ? await s.startTacticalLoad({request_message_id: 'tactical', save_name: 'old'}) :
+    await h.command({...await h.request('读旧档'), lifecycle_action: 'load_save'});
+  assert.equal(load.status, 'control_authorized', JSON.stringify(load));
+  // The new worker has a distinct epoch. Bind and actually hold the new game.
+  game.session.epoch++;
+  game.armed = false;
+  const ack = await h.observe({event: 'game_loaded', scene: 'gameplay', execution_id: load.execution_id,
+    ...await h.photo()});
+  assert.equal(ack.status, 'awaiting_role_readiness', JSON.stringify(ack));
+  assert.ok(game.owned && game.menu);
+  assert.deepEqual(s.challenge.requiredRoles, ['operator']);
+  return s.challenge;
+}
+
+test('player takes the verified load menu during handoff and resumes this game with Operator only', async t => {
+  for (const tactical of [true, false]) {
+    const h = await fixture(t), old = await loadHandoff(h, tactical);
+    await h.open('存一下然后保持暂停', {lifecycle_action: 'none'});
+    assert.equal((await h.ready(old)).status, 'rejected');
+    await h.holdMenu(true);
+    assert.ok(h.game.menu && !h.game.armed && !h.game.owned);
+    const task = await h.resume();
+    assert.deepEqual(h.s.challenge.requiredRoles, ['operator']);
+    assert.equal((await h.ready(old)).status, 'rejected');
+    await h.api(task);
+    await h.ready();
+    assert.equal(h.s.phase, 'playing');
+    assert.equal((await h.action()).result.status, 'applied');
+    assert.equal(h.trace.filter(x => x === 'release').length, 1);
+  }
+});
+
+// Exercise the real, authenticated local CU proxy/controller, including the
+// asynchronous Host callbacks. The original game process and inputs are fake.
+async function savePauseFixture(t, {load = false, existing = false} = {}) {
+  const controller = await createPrivateLifecycleControl();
+  const h = await fixture(t, controller), events = [], inputs = [], responses = new Map();
+  h.client.on('event', event => { if (event.event === 'assistant') events.push(event); });
+  const file = join(h.profile, 'current.sng');
+  if (existing) await writeFile(file, 'old');
+  const game = h.game;
+  let nextId = 0;
+  const image = {type: 'image', mimeType: 'image/png', data: 'fixture'};
+  const response = (payload, captured = true) => ({content: [
+    {type: 'text', text: JSON.stringify(payload)}, ...(captured ? [image] : [])]});
+  const lifecycle = new ComputerUseLifecycle({emit: value => responses.set(value.id, value),
+    spawnOriginal: async ({onMessage}) => ({
+      send(message) {
+        const handle = async () => {
+          if (message.method === 'initialize') return {};
+          if (message.method === 'tools/list') return {tools: NATIVE_CU_TOOLS.map(name => ({name, inputSchema: {type: 'object'}}))};
+          const {name, arguments: args} = message.params;
+          if (name === 'starcraft_screenshot') return response({status: 'captured'});
+          if (name === 'starcraft_briefing_record_stop') return response({status: 'idle'}, false);
+          inputs.push({name, args});
+          const shot = {status: 'captured'};
+          if (name === 'starcraft_type_text') return response({status: 'sent', after_screenshot: shot});
+          if (name === 'starcraft_click') {
+            if (args.expected_target) await game.save();
+            return response({status: game.clickUnknown ? 'unknown' : 'clicked',
+              first_click: {status: 'clicked', sent: 2}, after_screenshot: shot}, !game.noImage);
+          }
+          if (name === 'starcraft_key') {
+            await game.key();
+            return response({status: game.keyUnknown ? 'failed' : 'sent', after_screenshot: shot});
+          }
+          throw new Error('unexpected input');
+        };
+        if (message.id !== undefined) void handle().then(
+          result => onMessage({id: message.id, result}),
+          error => onMessage({id: message.id, error: {message: error.message}}));
+      },
+      async stop() { return {verified: true, remaining: []}; },
+    })});
+  async function rpc(method, params) {
+    const id = ++nextId;
+    await lifecycle.handle({jsonrpc: '2.0', id, method, params});
+    const reply = responses.get(id);
+    assert.ok(reply);
+    return reply.error ? {error: reply.error.message} :
+      reply.result.content ? JSON.parse(reply.result.content[0].text) : reply.result;
+  }
+  const tool = (name, args = {}) => rpc('tools/call', {name, arguments: args});
+  await controller.enable({phase: 'menu', episodeId: h.s.episodeId, reason: 'bootstrap'});
+  const link = connectLifecycleControl({...controller, lifecycle});
+  t.after(async () => { await controller.close(); link.close(); });
+  await link.ready;
+  await rpc('initialize', {clientInfo: {name: 'fixture'}});
+  await controller.release();
+  h.photo = async () => {
+    await tool('starcraft_screenshot');
+    const {observation} = await h.observe({event: 'current_observation'});
+    return {observation_id: observation.id, cu_generation: observation.generation};
+  };
+  const text = '请保存当前进度并保持暂停。';
+  const target = {save_name: 'current', profile_name: 'Pilot'};
+  const fields = {lifecycle_action: 'none', save_and_pause: {...target, evidence_text: text}};
+  let command;
+  if (load === 'binding') {
+    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    h.s.game.endEpisode = async () => ({native_cleanup_verified: true, worker_exit_verified: true});
+    const loadGrant = await h.s.startTacticalLoad({request_message_id: 'tactical', save_name: 'old'});
+    const previousLoad = h.s.onLoad;
+    h.s.onLoad = async input => { entered.resolve(); await release.promise; return previousLoad(input); };
+    game.session.epoch++;
+    game.armed = false;
+    const loading = h.observe({event: 'game_loaded', scene: 'gameplay', execution_id: loadGrant.execution_id,
+      ...await h.photo()});
+    await entered.promise;
+    assert.equal(h.s.phase, 'binding');
+    assert.equal(h.s.runRef, null);
+    const pending = h.open(text, fields);
+    await settle();
+    assert.ok(!h.trace.includes('freeze'));
+    release.resolve();
+    assert.equal((await loading).status, 'awaiting_role_readiness');
+    command = await pending;
+  } else {
+    if (load) h.previous = await loadHandoff(h);
+    command = await h.open(text, fields);
+  }
+  game.menu = true;
+  game.save = async () => { await writeFile(file, 'new state'); game.menu = false; };
+  game.key = async () => { game.menu = true; };
+  const binding = {execution_id: command.execution_id, ...target};
+  const mark = {...binding, scene: 'save_game', dialog_save_name: 'current',
+    observation_id: (await h.photo()).observation_id};
+  const click = (extra = {}) => tool('starcraft_click', {x: 170, y: 280, save_confirmation: {...mark, ...extra}});
+  const save = args => h.tool('interaction', 'scapi_save_context', {...binding, ...args});
+  const check = async scene => {
+    mark.observation_id = (await h.observe({event: 'current_observation'})).observation.id;
+    return save({...mark, action: 'check_save', scene});
+  };
+  return {...h, events, inputs, click, command, mark, tool, save, check, file, lifecycle};
+}
+
+test('save-pause click pauses before returning, then a fresh resume after tactical load needs only Operator', async t => {
+  const h = await savePauseFixture(t, {load: true});
+  const {game, s} = h;
+  assert.equal((await h.ready(h.previous)).status, 'rejected');
+  const reply = await h.click();
+  assert.equal(reply.save_and_pause?.status, 'paused', JSON.stringify(reply));
+  assert.ok(reply.save_and_pause.pause_confirmed && reply.save_and_pause.save_confirmed);
+  assert.deepEqual(h.inputs.map(x => x.name), ['starcraft_click', 'starcraft_key']);
+  assert.equal(h.inputs[1].args.key, 'f10');
+  for (const {args} of h.inputs) assert.deepEqual(args.expected_target,
+    {pid: identity.pid, process_creation: identity.process_creation});
+  assert.ok(game.menu && !game.armed && !s.actionsAllowed);
+  assert.equal(h.events.length, 1);
+  assert.equal(h.events[0].phase, 'final_answer');
+  assert.equal(h.events[0].role, 'interaction');
+  assert.equal(h.events[0].source, 'session_supervisor');
+  assert.deepEqual(h.events[0].save_pause, {save_name: 'current', save_confirmed: true, pause_confirmed: true});
+  assert.match(h.events[0].text, /保存「current」并暂停/);
+  assert.equal((await h.save({action: 'record_save'})).status, 'recorded');
+  assert.equal((await h.click()).error, 'CU_SAVE_PAUSE_INPUT_CLOSED');
+  assert.equal((await h.tool('starcraft_key', {key: 'f10'})).error, 'CU_SAVE_PAUSE_INPUT_CLOSED');
+  assert.equal((await h.api(h.command)).reason, 'save_pause_requires_new_player_resume');
+  assert.equal(h.inputs.length, 2);
+  const task = await h.open('继续打。');
+  game.menu = false;
+  const loaded = await h.report(task, await h.photo());
+  assert.equal(loaded.status, 'awaiting_role_readiness', JSON.stringify(loaded));
+  assert.deepEqual(s.challenge.requiredRoles, ['operator']);
+  assert.equal((await h.ready(h.previous)).status, 'rejected');
+  const api = await h.api(task);
+  const ready = await h.ready();
+  const action = await h.action();
+  assert.equal(action.result?.status, 'applied', JSON.stringify({api,ready,action,state:s.status()}));
+  assert.ok(!game.menu && game.armed);
+});
+
+test('save-pause needs an explicit bound decision, exact fresh dialog and name, not keywords or ordinary clicks', async t => {
+  const base = await fixture(t);
+  const args = await base.request('保存并暂停是什么意思？');
+  assert.equal((await base.command({...args, save_and_pause: {save_name: 'slot', evidence_text: '请执行'}})).reason,
+    'invalid_save_pause_request');
+  assert.equal((await base.command({...args, decision: 'withhold'})).status, 'withheld');
+  assert.equal(base.trace.length, 0);
+  const h = await savePauseFixture(t);
+  for (const extra of [{execution_id: 'other'}, {save_name: 'other'}, {profile_name: 'other'},
+    {dialog_save_name: 'other'}, {observation_id: 'stale'}, {scene: 'overwrite_confirmation'}])
+    assert.ok((await h.click(extra)).error);
+  assert.equal(h.inputs.length, 0);
+  const ordinary = await h.tool('starcraft_click', {x: 60, y: 70});
+  assert.equal(ordinary.save_and_pause, undefined);
+  assert.equal(h.inputs.length, 1);
+  assert.equal((await h.click()).error, 'CU_SAVE_CONFIRMATION_UNBOUND');
+  const {observation_id} = await h.photo();
+  await writeFile(h.file, 'unrelated change before Save');
+  assert.equal((await h.click({observation_id})).error, 'save_pause_target_changed');
+  assert.equal(h.inputs.length, 1);
+  assert.equal(h.events.length, 0);
+});
+
+test('save-pause requires the bound confirmation after entry, without guessing an arbitrary click or Enter', async t => {
+  const h = await savePauseFixture(t);
+  await h.tool('starcraft_type_text', {text: 'current', clear_backspaces: 8});
+  assert.equal((await h.tool('starcraft_click', {x: 180, y: 201})).error, 'CU_SAVE_CONFIRMATION_REQUIRED');
+  assert.equal((await h.tool('starcraft_key', {key: 'enter'})).error, 'CU_SAVE_CONFIRMATION_REQUIRED');
+  assert.equal((await h.tool('starcraft_key', {key: 'Return'})).error, 'CU_SAVE_CONFIRMATION_REQUIRED');
+  assert.equal(h.inputs.length, 1);
+  const {observation} = await h.observe({event: 'current_observation'});
+  const result = await h.click({observation_id: observation.id});
+  assert.equal(result.save_and_pause?.status, 'paused');
+  assert.equal(h.inputs.length, 3);
+});
+
+test('save-pause during load binding waits for the worker and handles a delayed file with 1.05 observer receipts', async t => {
+  const h = await savePauseFixture(t, {load: 'binding'});
+  const {game} = h;
+  const original = game.state.bind(game);
+  game.state = () => ({...original(), visible_phase: {available: false, fresh: true, reason: 'visible_boundary_unverified'}});
+  const later = Promise.withResolvers();
+  game.save = async () => {
+    game.menu = false;
+    setTimeout(() => later.resolve(writeFile(h.file, 'new')), 20);
+  };
+  const result = await h.click();
+  await later.promise;
+  assert.equal(result.save_and_pause?.status, 'paused', JSON.stringify(result));
+  assert.equal(h.trace.filter(x => x === 'freeze').length, 1);
+  assert.equal(h.inputs.length, 2);
+  assert.ok(game.menu && !game.armed);
+});
+
+test('save-pause keeps modal Save and overwrite separate from the root Game Menu and guards the retry', async t => {
+  const h = await savePauseFixture(t, {existing: true});
+  const {game} = h;
+  const originalState = game.state.bind(game), originalSave = game.save;
+  let dialog = true;
+  game.state = () => {
+    const state = originalState();
+    if (dialog) state.menu_open = state.menu_state.menu_open = false;
+    return state;
+  };
+  game.save = async () => {};
+  assert.equal((await h.click()).save_and_pause.status, 'check_save');
+  assert.equal((await h.save({action: 'record_save'})).reason, 'save_file_not_updated');
+  assert.equal((await h.check('save_game')).next, 'retry_save');
+  assert.equal((await h.click({save_name: 'other'})).error, 'save_pause_target_mismatch');
+  assert.equal((await h.click()).save_and_pause.status, 'check_save');
+  assert.equal((await h.check('overwrite_confirmation')).next, 'verify_overwrite');
+  assert.equal((await h.click()).error, 'save_pause_click_not_authorized');
+  assert.equal(h.inputs.length, 2);
+  game.save = async () => { dialog = false; await originalSave(); };
+  const reply = await h.click({scene: 'overwrite_confirmation'});
+  assert.equal(reply.save_and_pause?.status, 'paused', JSON.stringify(reply));
+  assert.equal(h.inputs.filter(i => i.name === 'starcraft_key').length, 1);
+  assert.equal((await h.save({action: 'record_save', execution_id: 'wrong'})).status, 'rejected');
+  assert.equal((await h.save({action: 'record_save'})).status, 'recorded');
+  await writeFile(h.file, 'another unrelated write');
+  assert.equal((await h.save({action: 'record_save'})).reason, 'save_pause_target_changed');
+});
+
+test('save-pause does not toggle an open menu and does not confuse a modal pause with Game Menu', async t => {
+  for (const modal of [true, false]) {
+    const h = await savePauseFixture(t);
+    h.game.save = async () => {
+      await writeFile(h.file, 'saved');
+      if (!modal) return;
+      const original = h.game.state.bind(h.game);
+      h.game.state = () => {
+        const state = original();
+        state.menu_open = state.menu_state.menu_open = false;
+        return state;
+      };
+    };
+    const {save_and_pause: actual} = await h.click();
+    assert.equal(actual.save_confirmed, true);
+    assert.equal(actual.pause_confirmed, !modal);
+    assert.equal(h.inputs.length, 1);
+    assert.equal(h.events.length, 1);
+    assert.equal(h.events[0].save_pause.pause_confirmed, !modal);
+    assert.ok(!h.game.armed);
+  }
+});
+
+test('save-pause needs observed gameplay and actual post-key pause, without replaying unknown input', async t => {
+  for (const fault of ['script', 'terminal', 'noImage', 'clickUnknown', 'keyUnknown', 'keyIgnored', 'changedIdentity']) {
+    const h = await savePauseFixture(t), {game} = h;
+    const save = game.save;
+    game.save = async () => {
+      await save();
+      if (fault === 'changedIdentity') game.session.process_creation = '133969114204560348';
+      if (fault === 'script' || fault === 'terminal') {
+        const original = game.state.bind(game);
+        game.state = () => {
+          const state = original();
+          if (fault === 'script') state.control = state.menu_state.control = 'script';
+          else state.visible_phase.phase = 'victory_visible';
+          return state;
+        };
+      }
+    };
+    game[fault] = true;
+    game.key = async () => {};
+    const {save_and_pause: actual} = await h.click();
+    assert.equal(actual?.pause_confirmed, false, fault);
+    assert.equal(actual.save_confirmed, fault !== 'clickUnknown', fault);
+    assert.equal(h.events.length, 1);
+    assert.equal(h.events[0].save_pause.pause_confirmed, false);
+    assert.equal((await h.click()).error, 'CU_SAVE_PAUSE_INPUT_CLOSED');
+    assert.equal(h.inputs.length, fault.startsWith('key') ? 2 : 1, fault);
+    assert.equal(h.trace.includes('release'), false);
+    assert.ok(!game.armed);
+  }
+});
+
+test('save-pause supersession, Stop and concurrent click never replay the old input or release the game', async t => {
+  for (const cancel of ['stop', 'supersede', 'release']) {
+    const h = await savePauseFixture(t);
+    const saved = Promise.withResolvers(), unblock = Promise.withResolvers(), original = h.game.save;
+    h.game.save = async () => { await original(); saved.resolve(); await unblock.promise; };
+    const input = h.click();
+    await saved.promise;
+    try {
+      assert.equal((await h.click()).error, 'CU_SAVE_PAUSE_INPUT_CLOSED');
+      if (cancel === 'stop') h.s.stop();
+      if (cancel === 'supersede') await h.open('只查看画面');
+      if (cancel === 'release') await h.cu.release({phase: 'stopped'});
+    } finally { unblock.resolve(); }
+    const result = await input;
+    assert.ok(result.error || result.save_and_pause?.status === 'rejected');
+    assert.equal(h.inputs.length, 1, cancel);
+    assert.equal(h.events.length, 0);
+    assert.equal(h.trace.includes('release'), false);
+    assert.ok(!h.game.armed);
+  }
+});
+
+test('unowned or changed handoff menu cannot transfer to a player save-pause', async t => {
+  for (const fault of ['ownership', 'identity', 'compaction']) {
+    const h = await fixture(t);
+    const old = await loadHandoff(h);
+    if (fault === 'ownership') h.game.owned = false;
+    if (fault === 'identity') h.game.capture_generation++;
+    if (fault === 'compaction') h.client.operator.protection = {phase: 'compacting'};
+    const result = await h.command({...await h.request('存档并暂停'),
+      save_and_pause: {save_name: 'slot', evidence_text: '存档并暂停'}});
+    assert.equal(result.reason, 'load_menu_ownership_unconfirmed', fault);
+    assert.ok(!h.cu.admission && h.game.menu && !h.game.armed);
+    assert.equal((await h.ready(old)).status, 'rejected');
+    assert.equal(h.trace.includes('freeze'), false);
+  }
 });
 
 test('pre-existing Operator protection defers ordinary CU without touching the native menu', async t => {
@@ -851,6 +1205,9 @@ for (const tactical of [true, false]) {
 
 test('Interaction receives save instructions and both check_save schemas with no new tools for other roles', () => {
   const prompt = rolePrompt('interaction');
+  for (const field of ['save_and_pause', 'save_confirmation', 'pause_confirmed']) assert.ok(prompt.includes(field));
+  assert.deepEqual(roleTools('interaction').find(tool => tool.name === 'scapi_player_command')
+    .inputSchema.properties.save_and_pause.required, ['save_name', 'evidence_text']);
   assert.match(prompt, /retry_save/);
   assert.match(prompt, /overwrite_confirmation/);
   for (const name of ['scapi_save_context', 'scapi_tactical_checkpoint']) {

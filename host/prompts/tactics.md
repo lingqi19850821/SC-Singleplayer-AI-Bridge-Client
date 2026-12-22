@@ -43,6 +43,11 @@ in `visible_losses_this_run`. See `tactics-wait`. An interruption grants no cont
 
 ## Automatic information
 
+Use `scapi_delivery({})` to read your settings. `{all:false}` mutes all automatic
+input, including immediate alerts and the digest. `{enable:["resources"]}` opens
+the resource feed. Only enabled feeds can satisfy wait conditions. Operator
+messages still interrupt waits. See manual topic `delivery` for all categories.
+
 - `unsupported_event` arrives immediately. `offscreen_non_enemy_contact`
   covers allied, rescuable or neutral sightings off camera for 5s without waking
   `wake_on_threat`.
@@ -77,6 +82,10 @@ in `visible_losses_this_run`. See `tactics-wait`. An interruption grants no cont
 - Keep `resource_changes` by site ID like buildings (`upsert` and `remove`).
   `resource_memory` replaces this map on recovery. Positions are last observations.
   `resource_clusters` separates `natural_geysers` from `gas_buildings`.
+- `visible_unit_effects.units` reports current visible effects such as
+  `stasis_field`. `visible_recall.count` counts current Recall visuals.
+  `recent_spell_sightings` gives past observations by kind with their
+  `observed_tick_ms` and count.
 - `viewport_interceptors.groups` counts fighters by relation and 3×3 screen cell
   in reading order, separate from world sectors and `enemy_observed.total`.
   Optional `trend` is majority heading or `mixed`. `recent_interceptors` dates

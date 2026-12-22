@@ -2714,7 +2714,7 @@ class MainWindow(QMainWindow):
                 ):
                     body = localize_review(body, event.get("review_parts"))
                 elif role == "interaction" and event.get("source") == "session_supervisor":
-                    body = localize_outcome_notice(body)
+                    body = localize_outcome_notice(body, event.get("save_pause"))
                 self._show_reply(role, body, from_model="source" not in event)
         elif kind == "account":
             account = event.get("account", event.get("result", event))

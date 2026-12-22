@@ -65,6 +65,8 @@ module_entry_for_api=cleanup.module_entry_for_api
 approved_candidate=cleanup.approved_candidate
 
 LOADER_ROOT=ROOT/'build/stage5'
+V69_LOADER=LOADER_ROOT/'stage5_loader_v69_selected_path.exe'
+V69_NEXT_LOADER=LOADER_ROOT/'stage5_loader_v69_next_episode.exe'
 V68_LOADER=LOADER_ROOT/'stage5_loader_v68_selected_path.exe'
 V68_NEXT_LOADER=LOADER_ROOT/'stage5_loader_v68_next_episode.exe'
 V67_LOADER=LOADER_ROOT/'stage5_loader_v67_selected_path.exe'
@@ -106,6 +108,7 @@ PRIOR_V49_NEXT_LOADER=LOADER_ROOT/'stage5_loader_v49_next_episode.exe'
 # The selected API can itself be an older release. Match both fixed names
 # against the same known pair before constructing any loader arguments.
 _LOADER_PAIRS={
+    69:(V69_LOADER,V69_NEXT_LOADER),
     68:(V68_LOADER,V68_NEXT_LOADER),
     67:(V67_LOADER,V67_NEXT_LOADER),
     66:(V66_LOADER,V66_NEXT_LOADER),
@@ -211,7 +214,7 @@ def _loader_supports_selected_path(candidate,loader):
 def loader_arguments(pid,candidate=CANDIDATE,game=None):
     """Return the exact argv for the selected candidate's loaders.
 
-    Fixed and episode loaders from v62 through v68 receive the selected game
+    Fixed and episode loaders from v62 through v69 receive the selected game
     executable as argv[3]. Older loaders keep the three-argument ABI.
     """
     if type(pid) is not int or not 0<pid<2**32:raise ValueError('positive Win32 PID required')
@@ -257,7 +260,7 @@ def candidate_layout(candidate=CANDIDATE):
     if C.sizeof(State)!=676 or struct.unpack('<3I',image.read(image.base+rva,12))!=(0x33504353,27,676):
         raise ValueError('current candidate is not protocol27/State676')
     # Match native loader's exact UTF-16 allowlist; no loading/execution here.
-    # The candidate argument is argv[2] for both the v62 through v68 four-argument and
+    # The candidate argument is argv[2] for both the v62 through v69 four-argument and
     # historical three-argument loaders, so this check needs no game selection.
     if (str(PureWindowsPath(candidate))+'\0').encode('utf-16le') not in loader.read_bytes():
         raise ValueError('candidate loader allowlist not confirmed')

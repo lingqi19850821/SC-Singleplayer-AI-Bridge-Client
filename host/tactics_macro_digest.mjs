@@ -67,6 +67,71 @@ const hostActionSeq=value=>Number.isSafeInteger(value)&&value>=0?value:null;
 const clone=value=>structuredClone(value);
 const valuesOf=value=>Array.isArray(value)?value:isObject(value)?Object.values(value):[];
 
+// Keep the projection common to periodic output, recovery, queued messages
+// and wait predicates. A run reference alone is never a report.
+const digestFields=new Map(Object.entries({
+  map:'map',player_colors:'map',
+  resources:'resources',resource_clusters:'resources',resource_memory:'resources',resource_changes:'resources',
+  own_summary:'own',own_groups:'own',building_changes:'buildings',building_memory:'buildings',
+  enemy_observed:'view',visible_unit_effects:'view',visible_recall:'view',recent_spell_sightings:'view',
+  viewport_interceptors:'view',recent_interceptors:'view',
+  visible_losses_this_run:'losses',non_enemy_contacts:'contacts',threat_summary:'threats',
+  unit_capabilities:'knowledge',capability_changes:'knowledge',
+}));
+const contactEnd='contact_no_longer_current';
+const digestCategories=[...new Set(digestFields.values()),'other'];
+
+export function projectDigest(result,delivery){
+  if(!isObject(result))return null;
+  if(!delivery||delivery.allEnabled)return result;
+  const allowed=key=>delivery.allows(digestFields.get(key)??'other');
+  const filtered={};
+  let content=false;
+  for(const [key,value] of Object.entries(result)){
+    if(key==='run_ref'||key==='action_seq'){filtered[key]=value;continue;}
+    if(key==='clear'){
+      const clear=Array.isArray(value)?value.filter(allowed):[];
+      if(!clear.length)continue;
+      filtered.clear=clear;
+    }else if(!allowed(key))continue;
+    else if(key==='threat_summary'&&!delivery.allows('contacts')&&value?.counts?.[contactEnd]){
+      // Legacy digests include contact expiry in the threat counter.
+      const {[contactEnd]:removed,...counts}=value.counts;
+      if(!Object.keys(counts).length)continue;
+      filtered.threat_summary={counts,total:value.total-removed,
+        last_kind:value.last_kind===contactEnd?null:value.last_kind};
+    }else if(key==='own_summary'&&isObject(value)){
+      const summary={...value};
+      if(!delivery.allows('production'))delete summary.active_work;
+      if(!delivery.allows('knowledge'))delete summary.unlearned_names;
+      if(!Object.keys(summary).length)continue;
+      filtered.own_summary=summary;
+    }else filtered[key]=value;
+    content=true;
+  }
+  return content?filtered:null;
+}
+
+// The all-on format includes placeholders for unobserved sources. If the
+// only real sample is muted, those placeholders must not start a new turn.
+function projectedWorld(result,delivery,previous){
+  const world=projectDigest(result,delivery)??{run_ref:result.run_ref};
+  if(!delivery||delivery.allEnabled)return world;
+  if(world.map?.grid==='unknown_bounds'&&!previous?.has('map'))delete world.map;
+  if(world.resources===null&&!previous?.has('resources'))delete world.resources;
+  if(world.resource_clusters?.mineral_patches===null&&!previous?.has('resource_clusters'))delete world.resource_clusters;
+  if(world.own_summary?.total_units===null&&!Object.keys(world.own_summary.by_name??{}).length&&
+     !previous?.has('own_summary')){
+    delete world.own_summary;delete world.own_groups;
+  }
+  if(world.enemy_observed?.currently_observed===false&&!previous?.has('enemy_observed'))delete world.enemy_observed;
+  // The last active row disappearing is a real change even when this
+  // subscription is the only remaining source in the digest.
+  if(previous?.has('non_enemy_contacts')&&delivery.allows('contacts'))world.non_enemy_contacts??=[];
+  if(previous?.has('unit_capabilities')&&delivery.allows('knowledge'))world.unit_capabilities??=[];
+  return world;
+}
+
 function unitName(row){
   return typeof row?.name==='string'&&row.name.length?row.name:'unknown';
 }
@@ -272,15 +337,20 @@ export class TacticsMacroDigest {
     this.buildings=new TacticsBuildings(sectorFor);
     this.liveMapSources=new Set();
     this.discreteRecords=new Map();
-    this.majorEventPending=false;
+    this.majorEvents=new Set();
+    this.deliveryRevision=0;
+    this.hiddenThreatSequence=0;
+    this.knowledgeMuted=false;
+    this.contactsMuted=false;
     this.majorEventRevision=0;
     this.emittedForRun=false;
     this.lastDigestKey=null;
+    this.lastSections=null;
     this.lastEmittedAt=null;
     this.lastPeriodicAt=null;
     this.pendingThreatCounts=new Map();
     this.pendingFighters=new Map();
-    this.pendingThreatSequences=new Set();
+    this.pendingThreatSequences=new Map();
     this.pendingThreatTotal=0;
     this.lastThreatKind=null;
     this.visibleLosses=null;
@@ -288,6 +358,71 @@ export class TacticsMacroDigest {
     this.pendingKnowledgeUpdates=new Map();
     this.nonEnemyContacts=new Map();
     this.learnedCapabilities=[];
+  }
+
+  allows(category){return this.delivery?.allows(category)!==false;}
+
+  deliveryChanged(previous){
+    this.deliveryRevision++;
+    // Closing a feed cannot turn an otherwise unchanged digest into a delta.
+    if(this.lastDigestKey!==null){
+      this._remember(projectedWorld(JSON.parse(this.lastDigestKey),this.delivery));
+    }
+    for(const category of this.majorEvents)if(!this.allows(category))this.majorEvents.delete(category);
+    if(!this.allows('contacts'))this.contactsMuted=true;
+    if(!this.allows('threats')){
+      for(const seq of this.pendingThreatSequences.keys())this.hiddenThreatSequence=Math.max(this.hiddenThreatSequence,seq);
+      this.pendingThreatCounts.clear();
+      this.pendingThreatSequences.clear();
+      this.pendingThreatTotal=0;
+      this.lastThreatKind=null;
+    }else if(!this.allows('contacts')){
+      this.pendingThreatTotal-=this.pendingThreatCounts.get(contactEnd)??0;
+      this.pendingThreatCounts.delete(contactEnd);
+      if(this.lastThreatKind===contactEnd)this.lastThreatKind=null;
+      for(const [seq,kind] of this.pendingThreatSequences)if(kind===contactEnd){
+        this.hiddenThreatSequence=Math.max(this.hiddenThreatSequence,seq);
+        this.pendingThreatSequences.delete(seq);
+      }
+    }
+    if(!this.allows('knowledge')){
+      this.knowledgeMuted=true;
+      this.pendingKnowledgeUpdates.clear();
+    }
+    if(!this.allows('view')){
+      this.pendingFighters.clear();
+      this.visibleEffects.pending.clear();
+    }
+    if(previous?.allows('buildings')===false&&this.allows('buildings')&&
+      (this.buildings.rows.size||this.buildings.received.size))this.buildings.buildingSnapshot=true;
+    if(previous?.allows('resources')===false&&this.allows('resources')&&
+      (this.buildings.sites.rows.size||this.buildings.sites.received.size))this.buildings.sites.needsSnapshot=true;
+  }
+
+  _remember(world){
+    this.lastDigestKey=JSON.stringify(world);
+    this.lastSections=new Set(Object.keys(world));
+  }
+
+  acceptRecovery(snapshot,{refresh=false}={}){
+    const received=projectDigest(snapshot,this.delivery);
+    if(received)this.buildings.accept(received);
+    if(!this.hasWorldBaseline)return;
+    if(!received&&(!this.delivery||this.delivery.allEnabled)){
+      this.buildings.needsSnapshot=true;
+      return;
+    }
+    // A subscription refresh has already delivered this state. Comparing to
+    // the pre-mute key would send it again on the next unrelated sample.
+    if(refresh&&received){
+      const {action_seq,building_memory,resource_memory,threat_summary,...world}=received;
+      this._remember(world);
+      this.emittedForRun=true;
+    }
+    if(!received?.building_memory&&this.allows('buildings')&&
+      (this.buildings.rows.size||this.buildings.received.size))this.buildings.buildingSnapshot=true;
+    if(!received?.resource_memory&&this.allows('resources')&&
+      (this.buildings.sites.rows.size||this.buildings.sites.received.size))this.buildings.sites.needsSnapshot=true;
   }
 
   _trackVisibleLoss(event){
@@ -307,7 +442,7 @@ export class TacticsMacroDigest {
     if(this.pendingThreatSequences.has(sequence))return true;
     this.lastThreatKind=kind;
     if(this.pendingThreatTotal>=MAX_PENDING_THREAT_EVENTS)return true;
-    if(isSafeInteger(sequence))this.pendingThreatSequences.add(sequence);
+    if(isSafeInteger(sequence))this.pendingThreatSequences.set(sequence,kind);
     this.pendingThreatCounts.set(kind,(this.pendingThreatCounts.get(kind)??0)+1);
     this.pendingThreatTotal++;
     return true;
@@ -398,6 +533,11 @@ export class TacticsMacroDigest {
     const explicitRun=runRef??null;
     if(explicitRun!==null&&explicitRun!==this.runRef)this.reset(explicitRun);
     let majorEvent=false;
+    const mark=category=>{
+      if(!this.allows(category))return;
+      this.majorEvents.add(category);
+      majorEvent=true;
+    };
     for(const message of list){
       if(!isObject(message))continue;
       const messageRun=message.current_run_ref??message.run_ref;
@@ -424,9 +564,12 @@ export class TacticsMacroDigest {
         if(mapSource&&!applied)continue;
         if(mapSource&&fresh)this.liveMapSources.add(record.source);
         const priorFighters=this.visibleEffects.fighters;
-        if(this.visibleEffects.observe(message,record,beforeView,this.information.view))majorEvent=true;
+        if(this.visibleEffects.observe(message,record,beforeView,this.information.view)){
+          if(this.allows('view'))mark('view');
+          else this.visibleEffects.pending.clear();
+        }
         const fighters=this.visibleEffects.fighters;
-        if(fighters&&fighters!==priorFighters){
+        if(fighters&&fighters!==priorFighters&&this.allows('view')){
           for(const relation of Object.keys(fighters.groups))this.pendingFighters.set(relation,fighters);
         }
         if(record.source==='minimap_geometry'&&
@@ -439,7 +582,7 @@ export class TacticsMacroDigest {
             const legend=record.result?.status==='available'?playerColorLegend(record.result.player_colors):null;
             if(JSON.stringify(this.playerColors)!==JSON.stringify(legend)){
               this.playerColors=legend;
-              if(legend)majorEvent=true;
+              if(legend)mark('map');
             }
           }
         }
@@ -463,7 +606,10 @@ export class TacticsMacroDigest {
             else this.buildings.observe(record.source,state);
           }
         }
-        if(record.source==='knowledge_updates')this._bufferKnowledge(record);
+        if(record.source==='knowledge_updates'){
+          if(!this.allows('knowledge'))this.knowledgeMuted=true;
+          else if(!this.knowledgeMuted||fresh)this._bufferKnowledge(record);
+        }
         if(record.source==='events'){
           const events=Array.isArray(record.result?.events)?record.result.events:
             isObject(record.result)&&typeof record.result.kind==='string'?[record.result]:[];
@@ -475,23 +621,31 @@ export class TacticsMacroDigest {
             if(kind==='visible_death'){
               if(message.historical!==true&&message.replayed!==true&&message.type!=='context_recovery'&&
                  record.restored_from_cache!==true&&(!message.run_ref||message.run_ref===this.runRef)&&
-                 this._trackVisibleLoss(event))majorEvent=true;
+                 this._trackVisibleLoss(event))mark('losses');
               continue;
             }
             if(kind==='offscreen_non_enemy_contact'){
               // A newly spotted allied/rescuable or neutral contact is a major
               // event, but never a threat and never a pending-threat count.
-              if(this._trackNonEnemyContact(event))majorEvent=true;
-            }else if(kind==='contact_no_longer_current'){
+              if(this.contactsMuted&&!fresh)continue;
+              if(this._trackNonEnemyContact(event))mark('contacts');
+            }else if(kind===contactEnd){
+              if(this.contactsMuted&&!fresh)continue;
               this._clearNonEnemyContact(event);
             }
-            if(MAJOR_EVENT_KINDS.has(kind))majorEvent=true;
-            this._trackThreatKind(kind,event?.sequence);
+            if(!THREAT_EVENT_KINDS.has(kind))continue;
+            if(!this.allows('threats')||(kind===contactEnd&&!this.allows('contacts'))){
+              if(isSafeInteger(event.sequence))this.hiddenThreatSequence=Math.max(this.hiddenThreatSequence,event.sequence);
+              continue;
+            }
+            if(this.hiddenThreatSequence&&(!fresh||event.sequence<=this.hiddenThreatSequence))continue;
+            if(MAJOR_EVENT_KINDS.has(kind))mark('threats');
+            this._trackThreatKind(kind,event.sequence);
           }
         }
       }
     }
-    if(majorEvent){this.majorEventPending=true;this.majorEventRevision++;}
+    if(majorEvent)this.majorEventRevision++;
     return {majorEvent};
   }
 
@@ -500,9 +654,18 @@ export class TacticsMacroDigest {
       [...OBSERVED_SOURCES].some(source=>this.information.states.get(source)?.status==='observed');
   }
 
+  get hasDigestFeed(){
+    return !this.delivery||this.delivery.allEnabled||digestCategories.some(category=>this.allows(category));
+  }
+
   // The full table is only materialized for recovery and explicit snapshots.
   get payload(){
-    return {...this._world(),...this.buildings.memory()};
+    if(!this.hasDigestFeed)return null;
+    const world=projectedWorld(this._world(),this.delivery,this.lastSections);
+    const tables=this.buildings.memory(this.delivery);
+    if(!tables.building_memory?.length&&!tables.resource_memory?.length&&
+      !this.buildings.pendingFor(this.delivery)&&!Object.keys(world).some(k=>k!=='run_ref'&&k!=='action_seq'))return null;
+    return {...world,...tables};
   }
 
   _world(){
@@ -661,28 +824,35 @@ export class TacticsMacroDigest {
   }
 
   takeDigest({now=this.now(),force=false,includeUnchanged=false,preview=false,stage=false,actionSeq=undefined}={}){
-    if(!this.hasWorldBaseline)return null;
-    const result=this._world();
+    if(!this.hasWorldBaseline||!this.hasDigestFeed)return null;
+    const result=projectedWorld(this._world(),this.delivery,this.lastSections);
     // The cadence key deliberately excludes action_seq: a host action counter
     // advancing without any world-state change must not emit a duplicate digest.
     // Pending threat counts are part of the key so a threat-only delta is not
     // dropped when the surrounding unit/terrain snapshot stayed unchanged.
     const {action_seq:_previousActionSeq,...worldState}=result;
     const key=JSON.stringify(worldState);
-    const changed=this.buildings.pending||key!==this.lastDigestKey;
+    const tablesPending=this.buildings.pendingFor(this.delivery);
+    const changed=tablesPending||key!==this.lastDigestKey;
     const pendingThreat=this.pendingThreatTotal>0;
     const knowledgePending=this.pendingKnowledgeUpdates.size>0;
+    const hasContent=tablesPending||Object.keys(worldState).some(key=>key!=='run_ref');
+    if(!hasContent&&!knowledgePending)return null;
     const emit=reason=>{
-      const stagedBuildings=this.buildings.stage();
-      const emitted={...worldState,...stagedBuildings,action_seq:hostActionSeq(actionSeq)};
+      const stagedBuildings=this.buildings.stage(this.delivery);
+      const emitted=hasContent?{...worldState,...stagedBuildings,action_seq:hostActionSeq(actionSeq)}:null;
       const knowledgeKeys=[...this.pendingKnowledgeUpdates.keys()];
       const knowledgeUpdates=knowledgeKeys.map(key=>this.pendingKnowledgeUpdates.get(key));
       if(preview)return {result:emitted,reason,knowledgeUpdates};
       // The emitted digest carries the summary, but the next calm digest must
       // not be treated as a change merely because the pending counts cleared.
-      const {threat_summary:_emittedThreatSummary,recent_interceptors:_recentFighters,...calmWorldState}=worldState;
+      const {threat_summary:_emittedThreatSummary,recent_interceptors:_recentFighters,
+        recent_spell_sightings:_recentSpells,...calmWorldState}=worldState;
+      const acceptSpells=this.visibleEffects.stage();
       const sightings=[...this.pendingFighters];
       const majorEventRevision=this.majorEventRevision;
+      const deliveryRevision=this.deliveryRevision;
+      const policyRevision=this.delivery?.revision;
       const threatCounts=[...this.pendingThreatCounts];
       const threatSequences=[...this.pendingThreatSequences];
       const generation=this.information;
@@ -690,25 +860,36 @@ export class TacticsMacroDigest {
       const commit=()=>{
         if(committed||generation!==this.information)return;
         committed=true;
-        this.buildings.accept(stagedBuildings);
-        for(const [index,key] of knowledgeKeys.entries()){
+        // A delayed receipt may still acknowledge continuously enabled
+        // channels, but must never consume events from a reopened channel.
+        const changed=deliveryRevision!==this.deliveryRevision;
+        const kept=changed?this.delivery?.since?.(policyRevision):null;
+        if(changed&&!kept)return;
+        const acknowledge=category=>!kept||kept.allows(category);
+        if(kept&&!projectDigest(emitted,kept)&&!(knowledgeKeys.length&&acknowledge('knowledge')))return;
+        this.buildings.accept(kept?projectDigest(stagedBuildings,kept)??{}:stagedBuildings);
+        if(acknowledge('view'))acceptSpells();
+        if(acknowledge('knowledge'))for(const [index,key] of knowledgeKeys.entries()){
           if(this.pendingKnowledgeUpdates.get(key)===knowledgeUpdates[index])this.pendingKnowledgeUpdates.delete(key);
         }
         // Observations may arrive while the input's audit entry is written.
         // Only consume the events captured in this snapshot.
-        for(const [relation,sample] of sightings){
+        if(acknowledge('view'))for(const [relation,sample] of sightings){
           if(this.pendingFighters.get(relation)===sample)this.pendingFighters.delete(relation);
         }
+        const acceptedThreat=kind=>acknowledge('threats')&&(kind!==contactEnd||acknowledge('contacts'));
         for(const [kind,count] of threatCounts){
+          if(!acceptedThreat(kind))continue;
           const remaining=(this.pendingThreatCounts.get(kind)??0)-count;
           if(remaining>0)this.pendingThreatCounts.set(kind,remaining);
           else this.pendingThreatCounts.delete(kind);
           this.pendingThreatTotal-=count;
         }
-        for(const sequence of threatSequences)this.pendingThreatSequences.delete(sequence);
+        for(const [sequence,kind] of threatSequences)if(acceptedThreat(kind))this.pendingThreatSequences.delete(sequence);
         if(!this.pendingThreatTotal)this.lastThreatKind=null;
-        if(this.majorEventRevision===majorEventRevision)this.majorEventPending=false;
-        this.emittedForRun=true;this.lastDigestKey=JSON.stringify(calmWorldState);
+        if(this.majorEventRevision===majorEventRevision)this.majorEvents.clear();
+        this.emittedForRun=true;
+        this._remember(kept?projectedWorld(calmWorldState,kept):calmWorldState);
         this.lastEmittedAt=now;
         if(reason!=='event')this.lastPeriodicAt=now;
       };
@@ -725,25 +906,31 @@ export class TacticsMacroDigest {
       // entries ride the next normal periodic/event digest instead, unless the
       // caller explicitly forces an emit.
       if(knowledgePending&&(force||periodicDue))return emit('periodic');
-      this.majorEventPending=false;return null;
+      this.majorEvents.clear();return null;
     }
     // A burst of threats must not keep pushing the normal clock back.
     if(force||periodicDue)return emit('periodic');
-    if((this.majorEventPending||pendingThreat)&&elapsed>=this.minEventDigestGapMs)return emit('event');
+    if((this.majorEvents.size||pendingThreat)&&elapsed>=this.minEventDigestGapMs)return emit('event');
     return null;
   }
 
-  recoveryRecords({actionSeq=undefined}={}){
+  recoveryRecords({actionSeq=undefined,currentOnly=false}={}){
     const records=[];
     for(const source of TACTICS_RECOVERY_SOURCES){
       const record=this.discreteRecords.get(source);
-      if(record)records.push(clone(record));
+      if(record&&this.allows(source==='objectives'?'mission':'status'))records.push(clone(record));
     }
     if(this.hasWorldBaseline){
-      const result={...this.payload,action_seq:hostActionSeq(actionSeq)};
+      const result=this.payload;
+      if(!result)return records;
+      result.action_seq=hostActionSeq(actionSeq);
+      if(currentOnly)delete result.threat_summary;
       delete result.visible_unit_effects;
+      delete result.visible_recall;
+      delete result.recent_spell_sightings;
       delete result.viewport_interceptors;
       delete result.recent_interceptors;
+      if(!Object.keys(result).some(key=>key!=='run_ref'&&key!=='action_seq'))return records;
       records.push({source:'tactics_macro_digest',update:'replace',result});
     }
     return records;

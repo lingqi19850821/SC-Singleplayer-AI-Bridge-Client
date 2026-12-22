@@ -499,8 +499,22 @@ def _tool_screenshot(args: dict[str, Any]) -> tuple[dict[str, Any], bytes | None
     return meta, png
 
 
-def _tool_click(args: dict[str, Any]) -> tuple[dict[str, Any], bytes | None]:
+def _input_target(args: dict[str, Any]) -> dict[str, Any]:
     target = _require_unique_game()
+    # This private restriction is supplied only by the supervised Save click.
+    # The normal foreground and exact executable checks still run at input.
+    expected = args.get("expected_target")
+    if expected is not None and expected != {
+        "pid": target["pid"], "process_creation": str(target["creation_time_filetime"])
+    }:
+        raise RuntimeError("save_pause_game_identity_changed")
+    return target
+
+
+def _tool_click(args: dict[str, Any]) -> tuple[dict[str, Any], bytes | None]:
+    if "save_confirmation" in args:
+        raise ValueError("save_confirmation_requires_host_grant")
+    target = _input_target(args)
     x = int(args["x"])
     y = int(args["y"])
     button = str(args.get("button", "left"))
@@ -568,7 +582,7 @@ def _tool_key(args: dict[str, Any]) -> tuple[dict[str, Any], bytes | None]:
     # Validate the key name before discovering/activating the game so a typo
     # fails closed with a clear error and never looks like a missing process.
     vk, shift = _resolve_key_binding(args.get("key"), args.get("vk"))
-    target = _require_unique_game()
+    target = _input_target(args)
     if args.get("focus_first", False):
         act = activate_exact_game(target)
         if act.get("status") != "foreground":
@@ -1340,6 +1354,20 @@ TOOLS: list[dict[str, Any]] = [
                 "y": {"type": "integer", "minimum": 0, "maximum": 479},
                 "button": {"type": "string", "enum": ["left", "right"], "default": "left"},
                 "double_click": {"type": "boolean", "default": False},
+                "save_confirmation": {
+                    "type": "object",
+                    "description": "Only on the single Save or authorized overwrite click under an active save_and_pause grant. Use the current image receipt, exact save name and visible dialog. The same input can reopen Game Menu once if the save is verified and active play resumed. Never repeat an uncertain click or menu key.",
+                    "properties": {
+                        "execution_id": {"type": "string", "minLength": 1},
+                        "observation_id": {"type": "string", "minLength": 1},
+                        "save_name": {"type": "string", "minLength": 1},
+                        "profile_name": {"type": "string", "minLength": 1},
+                        "scene": {"type": "string", "enum": ["save_game", "overwrite_confirmation"]},
+                        "dialog_save_name": {"type": "string", "minLength": 1},
+                    },
+                    "required": ["execution_id", "observation_id", "save_name", "scene"],
+                    "additionalProperties": False,
+                },
                 "focus_first": {"type": "boolean", "default": False},
                 "capture_after_ms": {"type": "integer", "minimum": 0, "maximum": 5000, "default": 0},
                 "start_briefing_record": {

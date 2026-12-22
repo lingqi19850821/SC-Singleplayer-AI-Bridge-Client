@@ -261,6 +261,41 @@ test('committed saves keep their original scope and receipt during a mode change
   assert.equal((await other.tool('tactics',list())).entries.length,1);
 });
 
+test('a delayed exec result stays in the original mode and terminal receipts cannot regress',async t=>{
+  const {start}=await sandbox(t);
+  const {c,raw,begin,tool}=await start();
+  const role='tactics',mode=c.knowledgeMode;
+  const item={type:'custom_tool_call',name:'exec',call_id:'same',input:'first()'};
+  const done={type:'custom_tool_call_output',call_id:'same',output:'Script completed\nPRIVATE'};
+  raw(role,item);
+  c.setKnowledgeMode({mode:'isolated_scope'});
+  begin(role,'isolated');
+  raw(role,{...item,input:'second()'},{turnId:'isolated'});
+  raw(role,done);
+  const view=args=>c.roleScripts({role,...args});
+  const isolated=(await view(list({view:'calls'}))).entries;
+  assert.equal(isolated.length,1);
+  assert.equal((await view(get(isolated[0].id))).entry.detail,undefined);
+  assert.equal((await view({operation:'current'})).entry.source,'second()');
+  raw(role,done,{turnId:'isolated'});
+  c.setKnowledgeMode({mode});
+  begin(role,'back');
+  const {entries}=await view(list({view:'calls'}));
+  assert.equal(entries.length,1);
+  const id=entries[0].id;
+  assert.equal((await view(get(id))).entry.detail,'completed');
+  assert.equal((await tool(role,get(id),{turnId:'back'})).entry.detail,undefined);
+  for(const detail of ['failed','yielded']){
+    await c.scripts.receipt(role,mode,id,detail,[],'');
+    assert.equal((await view(get(id))).entry.detail,'completed');
+  }
+  const other=await start();
+  assert.equal((await other.c.scripts.receipt(role,mode,id,'failed',[],'')).status,'rejected');
+  assert.equal((await c.scripts.receipt('operator',mode,id,'failed',[],'')).status,'rejected');
+  assert.equal((await view(get(id))).entry.detail,'completed');
+  assert.equal((await view(get(isolated[0].id))).status,'rejected');
+});
+
 test('links cannot redirect the storage of one role into a different directory',async t=>{
   const {root,start}=await sandbox(t);
   const {tool}=await start();

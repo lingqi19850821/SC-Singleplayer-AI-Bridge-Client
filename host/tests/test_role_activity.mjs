@@ -63,8 +63,193 @@ async function fixture(t,{initializeOnly=false}={}){
   }
   const inspect=async(operation,args={})=>(await request('role_scripts',{role:'operator',operation,...args})).result;
   const phase=r=>seen.findLast(x=>x.role===r)?.phase;
-  return {c,emit,raw,tool,inspect,seen,sent,published,log,phase,request};
+  return {c,emit,raw,tool,inspect,seen,sent,published,log,phase,request,root};
 }
+
+const exec=(call_id,input='await run()')=>({type:'custom_tool_call',name:'exec',call_id,input});
+const output=(call_id,line,type='custom_tool_call_output')=>({type,call_id,
+  output:[{type:'input_text',text:'Script '+line+'\nWall time 1s\nPRIVATE'}]});
+const wait=(call_id,cell_id)=>({type:'function_call',name:'wait',call_id,arguments:JSON.stringify({cell_id})});
+function action(c,id,callId='exec-'+randomUUID()){
+  const threadId=c.roles.operator.threadId;
+  c.activity.observe('operator',{id,method:'item/tool/call',params:{threadId,turnId:'operator-turn',
+    callId,tool:'scapi_action',arguments:{op:'action_chain',args:{purpose:'PRIVATE'}}}});
+  return ()=>c.operatorRpc.respond(id,{success:true,contentItems:[{type:'inputText',
+    text:JSON.stringify({result:{status:'completed',steps:['PRIVATE']}})}]});
+}
+
+test('tactical load receipts survive five retirements without reviving old activity',async t=>{
+  const {c,root,inspect,raw,seen,sent}=await fixture(t);
+  const role='tactics';
+  c.captureLastEndedContext=()=>{}; // No save export or actual game processes in the fixture.
+  c.computerUse={lifecycle:{}};
+  c.createSessionSupervisor();
+  c.operator.retireGameHost=async function({transport}){
+    assert.equal(transport,this.transport);this.transport=null;
+  };
+  for(let i=0;i<5;i++){
+    const episodeId='episode-'+i,call='load-'+i;
+    Object.assign(c.session,{phase:'playing',episodeId,runRef:'run',actionsAllowed:true});
+    c.runRef='run';
+    const preparation=c.nativeGamePreparation={runRoot:join(root,episodeId)};
+    const transport=c.operator.transport={async sessionControl({phase}){
+      assert.equal(phase,'end');return {status:'ended'};
+    }};
+    c.currentGameEvidence={preparation,transport,runRef:c.runRef,
+      evidence:{completion:Promise.resolve({nextCleanup:join(root,'cleanup.json'),proof:{worker_exit:{}}})}};
+    raw(exec(call,'await requestLoad()'),role);
+    const retiring=c.endGameEpisode({reason:'load_save'});
+    if(i%2===0)raw(output(call,'completed'),role);
+    await retiring;
+    c.activity.episode(c.session.episodeId='episode-'+(i+1));
+    if(i%2===1)raw(output(call,'completed'),role);
+    assert.equal((await inspect('current',{role})).status,'empty');
+  }
+  const {entries}=await inspect('list',{role,view:'calls'});
+  assert.equal(entries.length,5);
+  const details=[];
+  for(const {id} of entries){
+    const {entry}=await inspect('get',{role,id});
+    details.push([entry.episode_id,entry.detail]);
+    assert.equal(entry.source,'await requestLoad()');
+  }
+  assert.deepEqual(details,Array.from({length:5},(_,i)=>['episode-'+(4-i),'completed']));
+  assert.doesNotMatch(JSON.stringify(seen),/PRIVATE|requestLoad/);
+  assert.deepEqual(sent,[]);
+});
+
+test('a single running cell retains two foreground and three background chains across wait',async t=>{
+  const {c,raw,inspect,published,log,sent}=await fixture(t);
+  raw(exec('outer'));
+  action(c,1)();action(c,2)();
+  raw(output('outer','running with cell ID g3:266'));
+  raw(wait('w','g3:266'));
+  action(c,3)();action(c,4)();action(c,5)();
+  raw(output('w','completed','function_call_output'));
+  const {entries}=await inspect('list',{view:'calls'});
+  const {entry}=await inspect('get',{id:entries[0].id});
+  assert.equal(entry.detail,'completed');
+  assert.equal(entry.op,'action_chain completed ×5');
+  assert.doesNotMatch(JSON.stringify({entry,published,log}),/PRIVATE/);
+  assert.deepEqual(sent,[]);
+});
+
+test('yield, nested waits and concurrent calls require unambiguous identities',async t=>{
+  const {c,raw,inspect}=await fixture(t);
+  raw(exec('a','first()'));
+  raw(output('a','running with cell ID g3:1'));
+  action(c,0,'call_direct')(); // No indication this came from Code Mode.
+  action(c,1)(); // Still running even before wait starts.
+  raw(exec('b','second()'));
+  action(c,2)(); // No parent ID and two possible callers.
+  raw(output('b','running with cell ID g3:2'));
+  raw(wait('unknown','g9:1'));raw(output('unknown','failed','function_call_output'));
+  raw(wait('w1','g3:1'));
+  action(c,3)(); // A wait is not evidence of which script made the request.
+  raw(output('w1','running with cell ID g3:1','function_call_output'));
+  raw(wait('w2','g3:2'));
+  raw(output('w2','failed','function_call_output'));
+  raw(output('w2','completed','function_call_output'));
+  raw(output('a','completed','function_call_output')); // Wrong kind: not a wait.
+  const nested='exec-'+randomUUID();
+  action(c,4,nested)();action(c,5,nested)(); // Same request served from cache.
+  raw(wait('w3','g3:1'));raw(output('w3','completed','function_call_output'));
+  const {entries}=await inspect('list',{view:'calls'});
+  const b=(await inspect('get',{id:entries[0].id})).entry;
+  const a=(await inspect('get',{id:entries[1].id})).entry;
+  assert.deepEqual([b.detail,b.op],['failed','']);
+  assert.deepEqual([a.detail,a.op],['completed','action_chain completed ×2']);
+});
+
+test('a late wait updates its original call only, with role, turn and current display isolated',async t=>{
+  const {c,raw,emit,inspect}=await fixture(t);
+  raw(exec('same','old()'));raw(output('same','running with cell ID g2:2'));
+  raw(wait('w','g2:2'));
+  c.activity.reset();
+  emit('operator','turn/completed',{turn:{id:'operator-turn',status:'completed'}});
+  emit('operator','turn/started',{turn:{id:'new-turn'}});
+  const fresh=item=>emit('operator','rawResponseItem/completed',{item,turnId:'new-turn'});
+  fresh(exec('same','newer()'));
+  raw(output('w','failed','function_call_output'),'tactics');
+  fresh(output('w','failed','function_call_output'));
+  raw(output('w','completed','function_call_output'));
+  raw(output('w','failed','function_call_output'));
+  assert.equal((await inspect('current')).entry.source,'newer()');
+  fresh(output('same','failed'));
+  const {entries}=await inspect('list',{view:'calls'});
+  assert.equal((await inspect('get',{id:entries[1].id})).entry.detail,'completed');
+  assert.equal((await inspect('get',{id:entries[0].id})).entry.detail,'failed');
+  assert.equal((await inspect('get',{role:'tactics',id:entries[1].id})).status,'rejected');
+});
+
+test('an in-flight tool crossing a reset stays with its old call and never changes a newer cell',async t=>{
+  const {c,raw,inspect}=await fixture(t);
+  raw(exec('old','old()'));
+  const finish=action(c,1);
+  c.activity.reset();
+  raw(exec('old','old()')); // delayed duplicate must not become current again
+  assert.equal((await inspect('current')).status,'empty');
+  raw(exec('new','newer()'));
+  finish();
+  assert.equal((await inspect('current')).entry.op,'');
+  raw(output('old','completed'));
+  raw(output('old','failed'));
+  action(c,2)();
+  raw(output('new','completed'));
+  const {entries}=await inspect('list',{view:'calls'});
+  assert.equal(entries.length,2);
+  for(const {id} of entries){
+    const {entry}=await inspect('get',{id});
+    assert.deepEqual([entry.detail,entry.op],['completed','action_chain completed']);
+  }
+});
+
+test('a stale wait cannot claim another cell sharing a label or write through a replaced binding',async t=>{
+  const {c,raw,inspect}=await fixture(t);
+  for(const key of ['first','second']){
+    raw(exec(key));raw(output(key,'running with cell ID a:7'));
+  }
+  raw(wait('ambiguous','a:7'));raw(output('ambiguous','completed','function_call_output'));
+  raw(wait('wrong-kind',['a:7']));raw(output('wrong-kind','failed','function_call_output'));
+  raw(exec('third'));raw(output('third','running with cell ID b:1'));
+  raw(wait('rebound','b:1'));
+  c.activity.reset();
+  c.activity.bind('operator',c.roles.operator.threadId);
+  raw(output('rebound','completed','function_call_output'));
+  const {entries}=await inspect('list',{view:'calls'});
+  assert.equal(entries.length,3);
+  for(const {id} of entries)assert.equal((await inspect('get',{id})).entry.detail,'yielded');
+});
+
+test('malformed results and stopped activity cannot claim completion or expose private output',async t=>{
+  const {c,raw,inspect,seen}=await fixture(t);
+  raw(exec('broken'));
+  raw({type:'custom_tool_call_output',call_id:'broken',output:[{text:{match:'PRIVATE'}}]});
+  raw(exec('paused'));
+  raw(output('paused','running with cell ID 2'));
+  raw(wait('pending',2));
+  const {entries}=await inspect('list',{view:'calls'});
+  c.activity.stop();
+  raw(output('pending','completed','function_call_output'));
+  assert.equal((await inspect('get',{id:entries[0].id})).entry.detail,'yielded');
+  assert.equal((await inspect('get',{id:entries[1].id})).entry.detail,undefined);
+  assert.doesNotMatch(JSON.stringify(seen),/PRIVATE/);
+});
+
+test('a shared response with an ambiguous RPC id cannot assign one role’s data to another',async t=>{
+  const {c,raw,inspect}=await fixture(t);
+  for(const role of ['tactics','operator']){
+    raw(exec('same'),role);
+    c.activity.observe(role,{id:101,method:'item/tool/call',params:{threadId:c.roles[role].threadId,
+      turnId:role+'-turn',callId:'exec-'+randomUUID(),tool:'scapi_watch',arguments:{}}});
+  }
+  c.activity.endTool(null,null,101,{success:true,contentItems:[{text:'{"status":"woken"}'}]});
+  for(const role of ['tactics','operator']){
+    raw(output('same','completed'),role);
+    const {entries}=await inspect('list',{role,view:'calls'});
+    assert.equal((await inspect('get',{role,id:entries[0].id})).entry.op,'');
+  }
+});
 
 test('a paired player can browse history before starting roles without starting any thread',async t=>{
   const {c,request,sent}=await fixture(t,{initializeOnly:true});

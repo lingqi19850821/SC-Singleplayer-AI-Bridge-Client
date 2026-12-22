@@ -1,6 +1,8 @@
 // A Tactics wait is one outstanding role tool, never a game transport request.
 // Match only the public macro snapshot. Normal delivery retains ownership of
 // digest deltas, knowledge, ACKs and the original discrete messages.
+import {projectDigest} from './tactics_macro_digest.mjs';
+
 const integer=n=>Number.isSafeInteger(n)&&n>0;
 const text=s=>typeof s==='string'&&/[\p{L}\p{N}]/u.test(
   s.replace(/\\(?:[rntfv]|u[0-9a-f]{4}|x[0-9a-f]{2})|[\u115f\u1160\u3164\uffa0]/gi,''));
@@ -69,6 +71,21 @@ export class TacticsWait {
     this.pending=0;
     this.active=null;
   }
+  get delivery(){return this.role.owner.tacticsDigest?.delivery;}
+  deliveryChanged(previous){
+    // Until a fresh receipt arrives, the role cache may still hold a
+    // pre-mute snapshot. Retain uninterrupted feeds for new waits.
+    const last=this.role.information.states.get('tactics_macro_digest');
+    const cached=last===this.baseline?.last?this.baseline:null;
+    const prior=cached?cached.visible:projectDigest(last,previous);
+    this.baseline={last,visible:projectDigest(prior,this.delivery),losses:cached?.losses};
+    if(previous?.allows('losses')===false&&this.delivery?.allows('losses'))
+      this.baseline.losses={...this.role.owner.tacticsDigest.visibleLosses?.own};
+    const wait=this.active;
+    if(!wait)return;
+    if(this.delivery?.allows('production')===false)wait.completed=false;
+    if(this.baseline.losses)wait.losses=this.baseline.losses;
+  }
   playing(){
     const role=this.role,host=role.owner,s=host.session;
     return !host.stopped&&host.roles?.tactics===role&&!role.retired&&!role.failed&&
@@ -99,10 +116,14 @@ export class TacticsWait {
     if(this.pendingPeers||!this.current(this.latest)||
        (args.after_input!==undefined&&(args.after_input<this.firstValid||args.after_input>this.latest.id))||
        this.latest.turnId!==turnId)return rejected('tactics_input_changed');
-    const baseline=role.information.states.get('tactics_macro_digest');
+    const last=role.information.states.get('tactics_macro_digest');
+    const cached=last===this.baseline?.last?this.baseline:null;
+    const policy=Number.isInteger(role.digestRevision)?this.delivery?.since?.(role.digestRevision):null;
+    const baseline=cached?cached.visible:projectDigest(last,policy??this.delivery);
     const met=matches(args,baseline);
     const started=performance.now();
-    const entry={args,turnId,callId,token:this.latest,started,losses:baseline?.visible_losses_this_run?.own};
+    const entry={args,turnId,callId,token:this.latest,started,
+      losses:cached?.losses??baseline?.visible_losses_this_run?.own};
     const task=new Promise(resolve=>{entry.resolve=resolve;});
     this.active=entry;
     host.record('tactics_wait_started',{...args,call_id:callId,turn_id:turnId,
@@ -132,7 +153,8 @@ export class TacticsWait {
           if(event?.kind!=='building_completed'||!integer(event.sequence)||
              event.sequence<=(this.lastCompletion??0))continue;
           this.lastCompletion=event.sequence;
-          if(entry?.args.building_completed&&event.building_name===entry.args.building_completed)
+          if(this.delivery?.allows('production')!==false&&entry?.args.building_completed&&
+             event.building_name===entry.args.building_completed)
             entry.completed=true;
         }
       }
@@ -157,7 +179,15 @@ export class TacticsWait {
       if(wait.completed&&periodic)this.finish('woken','building_completed',true);
       return false;
     }
-    if(this.trigger(preview.result)||this.role.owner.watch?.wantsDigest(preview.result))return true;
+    if(!preview.result&&wait.completed&&periodic){
+      this.finish('woken','building_completed',true);
+      return true; // An independent knowledge notice is still due.
+    }
+    // A status can vanish before the next digest. Delivery is independent
+    // of finishing this wait, which still requires a role-selected condition.
+    if((this.delivery?.allows('view')!==false&&source.visibleEffects?.changed)||this.trigger(preview.result)||
+       (preview.knowledgeUpdates?.length&&requested(wait.args,'knowledge_updates'))||
+       (preview.result&&this.role.owner.watch?.wantsDigest(preview.result)))return true;
     wait.held=true;
     wait.checkedAt=now;
     wait.majorRevision=source.majorEventRevision;
@@ -168,6 +198,7 @@ export class TacticsWait {
   // accepted digest, not the last preview or a previous episode.
   trigger(digest){
     const wait=this.active;
+    digest=projectDigest(digest,this.delivery);
     if(!wait||!digest)return null;
     const own=digest.visible_losses_this_run?.own;
     if(requested(wait.args,'own_unit_lost')&&own?.units>(wait.losses?.units??0))return 'own_unit_lost';
@@ -180,19 +211,24 @@ export class TacticsWait {
     return matches(wait.args,digest);
   }
   accepted(token,turnId,messages){
+    if(this.baseline&&this.baseline.last!==this.role.information.states.get('tactics_macro_digest'))this.baseline=null;
     const peer=messages.some(m=>m.type==='role_message');
     if(token&&(peer||!this.current(this.latest)||this.latest.turnId!==turnId))this.firstValid=token.id;
     this.latest=token?{...token,turnId}:null;
     if(!this.active)return;
     const records=messages.filter(m=>!m.historical&&!m.replayed)
       .flatMap(m=>m.records??[]).filter(r=>!r.restored_from_cache);
-    const digest=records.find(r=>r.source==='tactics_macro_digest')?.result;
+    const digest=projectDigest(records.find(r=>r.source==='tactics_macro_digest')?.result,this.delivery);
     if(!this.current(this.active.token)){
       this.cancel(messages.find(m=>m.type!=='information')?.type??'context_changed');return;
     }
     const args=this.active.args;
-    const reason=peer?'role_message':this.trigger(digest)??records.flatMap(r=>
-      r.source==='events'?(r.result?.events??[r.result]).map(e=>e?.kind):[r.source])
+    const reason=peer?'role_message':this.trigger(digest)??records.flatMap(r=>{
+      if(r.source==='events')return (r.result?.events??[r.result])
+        .filter(e=>this.delivery?.allowsEvent?.(e?.kind,e)!==false).map(e=>e?.kind);
+      if(r.source==='tactics_macro_digest')return digest?[r.source]:[];
+      return this.delivery?.allowsSource?.(r.source)===false?[]:[r.source];
+    })
       .find(kind=>kind&&requested(args,kind));
     if(reason)this.finish('woken',reason,!!digest);
   }
@@ -201,7 +237,7 @@ export class TacticsWait {
   }
   reset(reason){
     this.cancel(reason);
-    this.latest=null;this.lastCompletion=0;
+    this.latest=null;this.lastCompletion=0;this.baseline=null;
   }
   finish(status,reason,deliveredDigest=false){
     const wait=this.active;

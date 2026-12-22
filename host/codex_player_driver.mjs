@@ -8,6 +8,8 @@ import {connectLeanPlayer,nativeCleanupConfirmed} from './lean_player_transport.
 import {compactCard} from './information_projection.mjs';
 import {PlayerInformationState,encodeInformationInput,compactInformationForModel,normalizeAttackLocationMessages} from './player_information_state.mjs';
 import {REFERENCE_TOOL,readPlayerReference,minimapToolResult} from './player_reference.mjs';
+import {RoleDelivery,projectDelivery} from './role_delivery.mjs';
+import {projectActionFeedback,projectWaitAction} from './delivery_feedback.mjs';
 
 export function actionToolResult(response, success, includePlacementImage, compact=false) {
   const card=response?.feedback?.command_card;
@@ -111,7 +113,7 @@ export class AppServerRpc extends EventEmitter {
   respond(id,result) {this.send({id,result});}
   async initialize() {
     const result=await this.request('initialize',{
-      clientInfo:{name:'scapi',title:'SCAPI Beta',version:'0.1.0-beta.7'},
+      clientInfo:{name:'scapi',title:'SCAPI Beta',version:'0.1.0-beta.8'},
       capabilities:{experimentalApi:true,explicitGatewayOauth:true,mcpServerOpenaiFormElicitation:true}});
     this.notify('initialized');return result;
   }
@@ -165,6 +167,7 @@ export class CodexPlayerDriver extends EventEmitter {
     this.onHostNotice=onHostNotice;this.connectHost=connectHost;this.lastReceipt=null;this.actionTail=Promise.resolve();
     this.tacticalOwnsMenu=tacticalOwnsMenu;
     this.informationState=new PlayerInformationState();this.needsInformationRebase=false;
+    this.delivery=new RoleDelivery();
     this.feedbackRun=null;this.feedbackRevisions={};this.inFlightInformation=null;
     if(!Number.isFinite(compactionTimeoutMs)||compactionTimeoutMs<=0)throw new Error('positive compaction timeout required');
     this.compactionTimeoutMs=compactionTimeoutMs;this.protection=null;this.protectionTail=Promise.resolve();
@@ -745,9 +748,12 @@ export class CodexPlayerDriver extends EventEmitter {
           status:'rejected',reason,command_sent:false})}]});return;
       }
       this.actionBusy=true;
+      const deliveryRevision=this.delivery.revision;
+      const feedback=value=>this.delivery.revision===0?value:
+        projectActionFeedback(value,this.delivery.since(deliveryRevision));
       const op=p.arguments?.op;
       const interruptible=['action_chain','wait_until'].includes(op)?
-        {id:randomUUID(),op,turnId:p.turnId,controller:new AbortController()}:null;
+        {id:randomUUID(),op,turnId:p.turnId,controller:new AbortController(),args:p.arguments.args}:null;
       this.interruptible=interruptible;
       if(op==='wait_until')this.onWaitStart?.(interruptible);
       this.actionTail=this.actionTail.then(async()=>{
@@ -796,7 +802,8 @@ export class CodexPlayerDriver extends EventEmitter {
           this.activeToolCall={callId:message.id??null,tool:p.tool};
           if(!isPassiveWait)this.lastActionDispatch=performance.now();
           const {placement_image, compact_feedback, ...action} = p.arguments;
-          response=await transport.request(action,{signal:interruptible?.controller.signal});
+          response=await transport.request(projectWaitAction(action,this.delivery.since(deliveryRevision)),
+            {signal:interruptible?.controller.signal});
           if(p.arguments?.op==='action_chain')this.lastActionDispatch=performance.now();
         } catch(error) {
           if(retired()){
@@ -812,7 +819,7 @@ export class CodexPlayerDriver extends EventEmitter {
           if(known)this.rememberActionFeedback(retained);
           this.recordAction(message,known?retained:null,{reason:known?'known_response_before_delivery_failure':'transport_request_failed'});
           this.replyAction(message,actionToolResult(
-            known?retained:{result:{status:'outcome_unknown',automatic_retry:false}}, !!known, p.arguments.placement_image === true,
+            known?feedback(retained):{result:{status:'outcome_unknown',automatic_retry:false}}, !!known, p.arguments.placement_image === true,
             p.arguments.compact_feedback===true));
           throw error;
         }
@@ -826,7 +833,7 @@ export class CodexPlayerDriver extends EventEmitter {
           }
         }
         // A game result belongs to the pending tool call, not another user turn.
-        this.replyAction(message,actionToolResult(response, true, p.arguments.placement_image === true,
+        this.replyAction(message,actionToolResult(feedback(response), true, p.arguments.placement_image === true,
           p.arguments.compact_feedback===true));
       }).catch(error=>{if(!retired())this.fail(error);}).finally(()=>{
         if(this.interruptible===interruptible)this.interruptible=null;
@@ -838,7 +845,19 @@ export class CodexPlayerDriver extends EventEmitter {
     }
     this.emit('notification',message);
   }
-  deliver(text,{recoveryGeneration=null,recoveryRun=null,guard=null}={}) {
+  deliveryChanged(previous){
+    this.informationState.recentThreats=this.informationState.recentThreats.filter(e=>this.delivery.allowsEvent(e.kind,e));
+    const wait=this.interruptible;
+    if(wait?.op==='wait_until'&&!wait.controller.signal.aborted){
+      const action={op:wait.op,args:wait.args};
+      // A worker already polling a now-muted condition cannot be retargeted.
+      // Cancel only that wait. Never cancel a command chain or consume mail.
+      const before=projectWaitAction(action,previous),after=projectWaitAction(before,this.delivery);
+      if(JSON.stringify(before.args)!==JSON.stringify(after.args))wait.controller.abort('operator_interrupt');
+    }
+  }
+  deliver(text,{recoveryGeneration=null,recoveryRun=null,guard=null,restore=null}={}) {
+    const revision=this.delivery.revision;
     let incomingMessages,filteredEmpty=false;
     try{
       const original=JSON.parse(text);
@@ -889,6 +908,22 @@ export class CodexPlayerDriver extends EventEmitter {
         text=encodeInformationInput([{...this.informationState.recoveryMessage({run,
           generation:recoveryGeneration}),protection:notice}]);
       }
+      if(restore){
+        const state=this.informationState;
+        if(!state.run||guard&&!guard())return {status:'superseded'};
+        const snapshot=state.recoveryMessage();
+        const records=snapshot.records.filter(r=>!restore.allowsSource(r.source)&&this.delivery.allowsSource(r.source));
+        const batch=[];
+        if(!restore.allows('status')&&this.delivery.allows('status')&&snapshot.context){
+          // A refresh has no Python delivery identity. Reusing the startup
+          // ID here could deduplicate this entire local snapshot as a retry.
+          const {delivery_id,...context}=snapshot.context;
+          batch.push({...context,restored_from_cache:true});
+        }
+        if(records.length)batch.push({type:'information',run_ref:state.run,records});
+        if(!batch.length)return {status:'no_cached_state'};
+        text=encodeInformationInput(batch);
+      }
       const messages=JSON.parse(text);
       const ids=messages.map(x=>x.delivery_id).filter(x=>typeof x==='string');
       // Python's one-inflight delivery protocol needs only the latest receipt,
@@ -898,11 +933,36 @@ export class CodexPlayerDriver extends EventEmitter {
       if(filtered.superseded.length)this.diagnose('superseded_current_records',{
         delivery_ids:ids,records:filtered.superseded});
       const preparedGeneration=this.compactionGeneration??0;
-      const prepared=this.informationState.prepare(filtered.text,{rebase:this.needsInformationRebase,
-        rebaseSources:this.informationRebaseSources});
-      const modelText=this.compactModelInput?compactInformationForModel(prepared.text,
-        this.needsInformationRebase?null:this.informationState):prepared.text;
-      const input=[{type:'text',text:modelText}];
+      // The wire baseline must continue through hidden patches. A cached
+      // refresh is only a projection, never the next wire baseline.
+      const prepared=restore?{text,commit:()=>{}}:this.informationState.prepare(filtered.text,
+        {rebase:this.needsInformationRebase,rebaseSources:this.informationRebaseSources});
+      let modelText;
+      const prepareInput=()=>{
+        const policy=this.delivery.since(revision);
+        let visible=prepared.text;
+        if(!policy.allEnabled){
+          const batch=projectDelivery(JSON.parse(visible),policy);
+          if(!batch.length)return null;
+          visible=encodeInformationInput(batch);
+        }
+        modelText=this.compactModelInput?compactInformationForModel(visible,
+          restore||this.needsInformationRebase?null:this.informationState):visible;
+        return [{type:'text',text:modelText}];
+      };
+      const commit=()=>{
+        prepared.commit();
+        const policy=this.delivery.since(revision);
+        if(!policy.allEnabled)this.informationState.recentThreats=
+          this.informationState.recentThreats.filter(e=>policy.allowsEvent(e.kind,e));
+      };
+      const muted=()=>{
+        commit();
+        const receipt={status:'filtered_by_role',key:JSON.stringify(ids),modelInputBytes:0,
+          hostInputBytes:Buffer.byteLength(text),omitted_records:filtered.omittedRecords};
+        if(ids.length)this.lastReceipt=receipt;
+        return receipt;
+      };
       let receipt;
       const requestInput=(method,params)=>{
         const pending=this.rpc.request(method,params);
@@ -915,6 +975,8 @@ export class CodexPlayerDriver extends EventEmitter {
       try {
         if(guard&&!guard())return {status:'superseded'};
         if(this.closing)throw new Error('model-input session closing');
+        let input=prepareInput();
+        if(!input)return muted();
         if(this.activeTurn) {
           const expectedTurnId=this.activeTurn;
           try {
@@ -930,6 +992,8 @@ export class CodexPlayerDriver extends EventEmitter {
             if(this.closing)throw new Error('model-input session closing');
             this.activeTurn=null;
             if(this.closing)throw new Error('model-input session closing');
+            input=prepareInput();
+            if(!input)return muted();
             receipt=await requestInput('turn/start',{threadId:this.threadId,input});
             this.activeTurn=this.lastCompletedTurn===receipt.turn.id?null:receipt.turn.id;
           }
@@ -949,7 +1013,12 @@ export class CodexPlayerDriver extends EventEmitter {
         if(this.inFlightInformation===inFlight)this.inFlightInformation=null;
       }
       if(guard&&!guard())return {status:'superseded'};
-      prepared.commit();
+      commit();
+      if(restore){
+        // Recovery omits transient effects. The next live view must therefore
+        // include unchanged fields before dependent patches can resume.
+        if(messages.some(m=>m.records?.some(r=>r.source==='observe_view')))this.informationState.viewNeedsRefresh=true;
+      }
       const deliveredSources=prepared.deliveredSources??(prepared.hasView?['observe_view']:[]);
       if(preparedGeneration===(this.compactionGeneration??0)){
         for(const source of deliveredSources)this.informationRebaseSources?.delete(source);
@@ -965,7 +1034,11 @@ export class CodexPlayerDriver extends EventEmitter {
         supersededCurrentRecords:filtered.superseded.length,omitted_records:filtered.omittedRecords};
       const acceptedReceipt={key:JSON.stringify(ids),turnId:receipt.turnId??receipt.turn?.id,...inputMetrics};
       if(ids.length)this.lastReceipt=acceptedReceipt;
-      this.onAcceptedInput?.(modelText);
+      if(this.delivery.revision===revision)this.onAcceptedInput?.(modelText);
+      else {
+        const stillVisible=projectDelivery(JSON.parse(modelText),this.delivery.since(revision));
+        if(stillVisible.length)this.onAcceptedInput?.(encodeInformationInput(stillVisible));
+      }
       this.emit('delivered',{delivery_ids:ids,turnId:receipt.turnId??receipt.turn?.id,...inputMetrics});
       return acceptedReceipt;
     });

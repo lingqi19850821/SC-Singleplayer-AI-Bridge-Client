@@ -3,7 +3,8 @@
 
 export const WATCH_TOOL={type:'function',name:'scapi_watch',
   description:'During play, await the next matching update already sent to your role. Use inside your own Code Mode script. Role messages interrupt. See manual topic background-scripts.',
-  inputSchema:{type:'object',properties:{event_kinds:{type:'array',items:{type:'string'}},
+  inputSchema:{type:'object',properties:{event_kinds:{type:'array',items:{type:'string'},
+      description:'Operator uses building_completed for construction. A construction_completed filter also matches it.'},
     sources:{type:'array',items:{type:'string'}},timeout_ms:{type:'integer',minimum:1}},additionalProperties:false}};
 export const INTERRUPT_TOOL={type:'function',name:'scapi_action_control',
   description:'Operator only. Inspect the active action_chain or wait_until and request its interruption by action_id. The original action receipt confirms what ran. No new game command.',
@@ -98,6 +99,9 @@ export class RoleWatch {
        ['event_kinds','sources'].some(k=>Object.hasOwn(args,k)&&!names(args[k]))||
        (Object.hasOwn(args,'timeout_ms')&&(!Number.isSafeInteger(args.timeout_ms)||args.timeout_ms<1)))
       return reject('invalid_watch');
+    if(role==='operator'&&args.event_kinds?.includes('construction_completed')){
+      args={...args,event_kinds:args.event_kinds.map(k=>k==='construction_completed'?'building_completed':k)};
+    }
     const peer=this.consume(role);
     if(peer)return {status:'interrupted',triggered_by:'role_message',message_id:peer};
     const start=performance.now();

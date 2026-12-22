@@ -154,10 +154,14 @@ export class ScriptStore {
     if(call==='receipt'){
       if(!uuid(args.id)||!['completed','failed','yielded','interrupted'].includes(args.detail)||
          !Array.isArray(args.dependencies)||!args.dependencies.every(uuid))return reject('invalid_script_receipt');
-      db.prepare(`INSERT OR REPLACE INTO receipts(entry_id,detail,refs)
-        SELECT id,?,? FROM entries WHERE id=? AND session_id=? AND name IS NULL`)
+      // A yielded call can yield again or finish. A terminal result is final,
+      // even when a duplicate or delayed notification reaches this worker.
+      const update=db.prepare(`INSERT INTO receipts(entry_id,detail,refs)
+        SELECT id,?,? FROM entries WHERE id=? AND session_id=? AND name IS NULL
+        ON CONFLICT(entry_id) DO UPDATE SET detail=excluded.detail,refs=excluded.refs
+        WHERE receipts.detail='yielded'`)
         .run(args.detail,JSON.stringify({dependencies:args.dependencies,op:args.op}),args.id,ctx.session);
-      return {status:'recorded'};
+      return update.changes?{status:'recorded'}:reject('stale_script_receipt');
     }
     if(!call&&args.operation==='list')return list(db,args);
     if(!call&&args.operation==='get')return get(db,args.id);

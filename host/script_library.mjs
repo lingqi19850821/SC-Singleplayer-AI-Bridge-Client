@@ -41,7 +41,7 @@ export class ScriptLibrary {
   beginTurn(client,role,turnId){
     const state=client.roles[role];
     if(!state||!turnId||this.turns.get(state)?.turn===turnId)return;
-    this.turns.set(state,{turn:turnId,generation:this.generation,mode:client.knowledgeMode,
+    this.turns.set(state,{turn:turnId,generation:this.generation,mode:client.knowledgeMode,captured:new Set(),
       model:state.selection?.model,effort:state.selection?.effort??null});
   }
   invalidateMode(){this.generation++;}
@@ -75,7 +75,8 @@ export class ScriptLibrary {
     const item=p.item;
     if(item?.type!=='custom_tool_call'||item.name!=='exec'||
        (item.namespace!=null&&item.namespace!==''&&item.namespace!=='functions')||
-       typeof item.input!=='string'||!item.input.trim()||typeof item.call_id!=='string'||!item.call_id)return;
+       typeof item.input!=='string'||!item.input.trim()||typeof item.call_id!=='string'||!item.call_id||
+       !current(client,role,p))return;
     return this.request(client,role,p,item.call_id,item.input).then(result=>{
       if(result.status==='rejected'&&result.reason!=='stale_script_binding')this.warn();
       return result;

@@ -96,6 +96,38 @@ class RoleActivityTests(unittest.TestCase):
         self.assertFalse(page.source.toPlainText())
         self.assertEqual([request[0] for request in b.requests], ["initialize", "role_scripts", "role_scripts"])
 
+    def test_save_pause_notice_uses_only_the_supervisor_receipt(self):
+        self.start()
+        slot = "Test {1}"
+        base = {"event": "assistant", "role": "interaction", "source": "session_supervisor",
+                "phase": "final_answer"}
+        for language, success, saved, unsaved, paused, uncertain in [
+            ("en", "Saved", "Save confirmed", "Save unconfirmed", "Game paused", "Pause unconfirmed"),
+            ("zh-Hans", "已确认保存", "已确认存档", "尚未确认存档", "游戏已暂停", "游戏暂停未确认"),
+            ("zh-Hant", "已確認儲存", "已確認存檔", "尚未確認存檔", "遊戲已暫停", "遊戲暫停未確認"),
+        ]:
+            self.window.preferences = replace(self.window.preferences, language=language)
+            self.window.apply_preferences()
+            for wrote, held in [(True, True), (True, False), (False, True), (False, False)]:
+                text = (f"已确认保存「{slot}」并暂停游戏。等待你的继续指令。" if wrote and held else
+                        (f"已确认存档「{slot}」写入。" if wrote else f"尚未确认存档「{slot}」写入。")
+                        + ("游戏已暂停。" if held else "游戏暂停未确认。") + "未自动重复输入。")
+                receipt = {"save_name": slot, "save_confirmed": wrote, "pause_confirmed": held}
+                event = {**base, "text": text, "save_pause": receipt}
+                self.backend.event.emit(event)
+                line = self.window.chat.toPlainText().splitlines()[-1]
+                self.assertIn(slot, line)
+                self.assertIn(success if wrote and held else saved if wrote else unsaved, line)
+                if not (wrote and held):
+                    self.assertIn(paused if held else uncertain, line)
+                self.assertEqual(event["text"], text)
+                for altered in (dict(event, source="other"), dict(event, text=text + " extra"),
+                                dict(event, save_pause=None), dict(event, save_pause=dict(receipt, save_confirmed=1)),
+                                dict(event, save_pause=dict(receipt, save_name="other")),
+                                {k: v for k, v in event.items() if k != "source"}):
+                    self.backend.event.emit(altered)
+                    self.assertTrue(self.window.chat.toPlainText().endswith(altered["text"]))
+
     def test_old_host_no_requests_no_activity(self):
         self.start(legacy=True)
         count = len(self.backend.requests)

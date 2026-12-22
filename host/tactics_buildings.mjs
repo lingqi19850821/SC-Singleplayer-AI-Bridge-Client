@@ -93,7 +93,16 @@ export class TacticsBuildings extends ObservedTable {
     this.viewAvailable=false;
   }
 
-  get pending(){return this.needsSnapshot||this.dirty.size>0||this.sites.dirty.size>0;}
+  // A deferred recovery owes both tables. A single feed can also reopen
+  // independently without replacing the other table.
+  set needsSnapshot(value){this.buildingSnapshot=this.sites.needsSnapshot=value;}
+  get needsSnapshot(){return this.buildingSnapshot||this.sites.needsSnapshot;}
+  get pending(){return this.pendingFor();}
+
+  pendingFor(delivery){
+    return (delivery?.allows('buildings')!==false&&(this.buildingSnapshot||this.dirty.size>0))||
+      (delivery?.allows('resources')!==false&&(this.sites.needsSnapshot||this.sites.dirty.size>0));
+  }
 
   observeSites(state){
     if(!current(state)||!object(state.sites)&&!Array.isArray(state.sites))return;
@@ -228,18 +237,27 @@ export class TacticsBuildings extends ObservedTable {
     }
   }
 
-  // Both tables travel in the same digest and share its recovery receipt.
-  memory(){return {building_memory:this.snapshot(),resource_memory:this.sites.snapshot()};}
-
-  stage(){
-    if(this.needsSnapshot)return this.memory();
-    return {...(this.dirty.size?{building_changes:this.changes()}:{}),
-      ...(this.sites.dirty.size?{resource_changes:this.sites.changes()}:{})};
+  // A role may accept one table while the other feed is off. Do not stage
+  // hidden rows or advance their receipt. Reopening sends a single snapshot.
+  stage(delivery,full=false){
+    const result={};
+    if(delivery?.allows('buildings')!==false){
+      if(full||this.buildingSnapshot)result.building_memory=this.snapshot();
+      else if(this.dirty.size)result.building_changes=this.changes();
+    }
+    if(delivery?.allows('resources')!==false){
+      if(full||this.sites.needsSnapshot)result.resource_memory=this.sites.snapshot();
+      else if(this.sites.dirty.size)result.resource_changes=this.sites.changes();
+    }
+    return result;
   }
+
+  memory(delivery){return this.stage(delivery,true);}
 
   accept({building_memory,building_changes,resource_memory,resource_changes}){
     this.acknowledge(building_memory,building_changes);
     this.sites.acknowledge(resource_memory,resource_changes);
-    if(building_memory)this.needsSnapshot=false;
+    if(building_memory)this.buildingSnapshot=false;
+    if(resource_memory)this.sites.needsSnapshot=false;
   }
 }

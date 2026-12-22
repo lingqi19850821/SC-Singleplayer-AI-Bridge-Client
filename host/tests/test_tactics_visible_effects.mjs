@@ -192,3 +192,61 @@ test('Operator replay does not republish a screen-only effect from a stored unit
   update.commit();
   assert.deepEqual(s.view.units[token].visible_states,['cloaked','defensive_matrix']);
 });
+
+const recallArea={kind:'recall',visible_bounds_px:{left:100,right:170,top:25,bottom:86}};
+const spellView=(tick,areas=[],states=[])=>({...view({[token]:enemy(states)}),observed_tick_ms:tick,visible_effects:areas});
+
+test('Recall counts only visible areas, never infers a caster, destination or allegiance',()=>{
+  const d=new TacticsMacroDigest();
+  const sample=spellView(40,[{...recallArea,caster:'private',target:'hidden'},recallArea,
+    {kind:'dark_swarm'}, {kind:'recall'}, {...recallArea,visible_bounds_px:{left:3,right:1,top:0,bottom:1}}]);
+  deliver(d,[replace(sample)]);
+  const first=d.takeDigest({now:0}).result;
+  assert.deepEqual(first.visible_recall,{observed_tick_ms:40,count:2});
+  assert.doesNotMatch(JSON.stringify(first),/private|hidden|visible_bounds_px/);
+  deliver(d,[patch({'/observed_tick_ms':41,'/visible_effects':[]})]);
+  const clear=d.takeDigest({now:4000}).result;
+  assert.equal(clear.visible_recall,undefined);
+  assert.equal(clear.recent_spell_sightings,undefined);
+  for(const meta of [{replayed:true},{historical:true},{type:'context_recovery'},{run_ref:'old'}]){
+    deliver(d,[replace(sample)],meta);
+    assert.equal(d.payload.visible_recall,undefined);
+  }
+  deliver(d,[{...replace(sample),restored_from_cache:true}]);
+  assert.equal(d.payload.visible_recall,undefined);
+  assert.equal(d.payload.recent_spell_sightings,undefined);
+});
+
+test('brief Recall and Stasis sightings survive until acceptance without becoming current or crossing a run',()=>{
+  const d=new TacticsMacroDigest();
+  const sample=(tick,active)=>deliver(d,[replace(active?
+    spellView(tick,[recallArea],['stasis_field']):spellView(tick))]);
+  sample(10,false);d.takeDigest({now:0});
+  sample(20,true);sample(30,false);
+  assert.equal(d.takeDigest({now:100}),null);
+  const first=d.takeDigest({now:3000,stage:true});
+  const history={recall:{observed_tick_ms:20,count:1},stasis_field:{observed_tick_ms:20,count:1}};
+  assert.deepEqual(first.result.recent_spell_sightings,history);
+  assert.equal(first.result.visible_unit_effects,undefined);
+  assert.equal(first.result.visible_recall,undefined);
+  assert.doesNotMatch(JSON.stringify(d.recoveryRecords()),/stasis_field|recall|recent_spell/);
+  const retry=d.takeDigest({now:3001,stage:true});
+  assert.deepEqual(retry.result.recent_spell_sightings,history);
+  sample(40,true);sample(50,false);retry.commit();
+  assert.equal(d.takeDigest({now:6500}).result.recent_spell_sightings.recall.observed_tick_ms,40);
+  assert.equal(d.takeDigest({now:25000}),null);
+  sample(70,true);d.reset('next');first.commit();
+  assert.doesNotMatch(JSON.stringify(d.payload),/stasis_field|recall|recent_spell/);
+});
+
+test('cached and replayed macro snapshots discard current and recent spell fields',()=>{
+  const s=new PlayerInformationState();
+  const spells=replace({run_ref:run,resources:{minerals:50},visible_recall:{count:1},
+    visible_unit_effects:{units:[enemy(['stasis_field'])]},
+    recent_spell_sightings:{recall:{count:1}}},'tactics_macro_digest');
+  s.prepare(JSON.stringify([message([spells])])).commit();
+  assert.doesNotMatch(JSON.stringify(s.recoveryMessage()),/recall|stasis_field|recent_spell/);
+  const replay=s.prepare(JSON.stringify([message([spells],{replayed:true})]));
+  assert.doesNotMatch(replay.text,/recall|stasis_field|recent_spell/);
+  assert.match(replay.text,/minerals/);
+});

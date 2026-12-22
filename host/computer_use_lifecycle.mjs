@@ -61,6 +61,7 @@ export class ComputerUseLifecycle {
     this.initializeParams=null;this.initializeResult=null;this.toolInventory=null;this.toolsSignature=null;
     this.failedReason=null;this.cleanup=null;this.starting=null;this.releasing=null;
     this.lastImageReceipt=null;this.lastConfirmedClick=null;
+    this.saveGrant=null;
     // Digest progress is model-facing only for native briefing tools; it is
     // reset with the live image receipt on a new generation.
     this.briefingDigest=null;this.briefingDigestViewed=new Set();
@@ -68,7 +69,8 @@ export class ComputerUseLifecycle {
   status(){return clone({phase:this.phase,episodeId:this.episodeId,generation:this.generation,
     admission:this.admission,state:this.state,childIdentity:this.child?.identity??null,
     cleanup:this.cleanup,failedReason:this.failedReason,inFlight:this.pending.size,pendingApprovals:this.approvals.size,
-    lastImageReceipt:this.lastImageReceipt,briefingDigest:this.briefingDigest});}
+    lastImageReceipt:this.lastImageReceipt,briefingDigest:this.briefingDigest,
+    ...(this.saveGrant?{savePauseId:this.saveGrant.id}:{})});}
   // The supervisor consumes only the resulting counters. Indices are tracked
   // here so a paginated digest can prove that every captured sheet was viewed.
   trackBriefingDigest(name,params,result){
@@ -144,6 +146,10 @@ export class ComputerUseLifecycle {
     if(value.generation!==this.generation){this.lastImageReceipt=null;this.lastConfirmedClick=null;this.briefingDigest=null;
       this.briefingDigestViewed=new Set();}
     this.generation=value.generation;this.phase=value.phase;this.episodeId=value.episodeId;
+    // A new player execution can reuse the same live CU generation.
+    this.saveGrant=value.phase==='player_control'&&value.savePauseId&&this.savePauseCheck?
+      {id:value.savePauseId,generation:this.generation,episodeId:this.episodeId,
+        targetName:value.savePauseName?.trim().replace(/\.sng$/i,'').toLowerCase()}:null;
     this.admission=true;this.failedReason=null;this.cleanup=null;
     if(this.initializeParams)await this.ensureStarted();
     return this.status();
@@ -250,6 +256,69 @@ export class ComputerUseLifecycle {
     try{await this.child.checkpoint(stage);}
     catch(error){this.admission=false;this.state='cleanup_failed';this.failedReason=/^CU_PROCESS_TRACKING_FAILED(?::CU_[A-Z_]+)?$/.test(error.message)?error.message:'CU_PROCESS_TRACKING_FAILED';throw new Error(this.failedReason);}
   }
+  // Interaction identifies the actual Save/overwrite control on its last live
+  // image. This remains a single original CU call from the role's perspective.
+  // The private controller can approve only this click and a single F10, never
+  // an arbitrary command, key or coordinate from the Host.
+  async confirmSaveClick(grant,params,upstreamId){
+    const {save_confirmation:mark,...args}=params.arguments;
+    const image=this.lastImageReceipt;
+    if(!grant||params.name!=='starcraft_click'||mark?.execution_id!==grant.id||
+        Object.keys(mark).some(key=>!['execution_id','observation_id','scene','save_name','profile_name','dialog_save_name'].includes(key)||
+          typeof mark[key]!=='string'||!mark[key].trim())||
+        !image?.has_image||image.id!==mark.observation_id||image.generation!==grant.generation||
+        args.double_click||args.start_briefing_record||args.button&&args.button!=='left'||
+        !Number.isInteger(args.x)||args.x<0||args.x>=640||!Number.isInteger(args.y)||args.y<0||args.y>=480)
+      throw new Error('CU_SAVE_CONFIRMATION_UNBOUND');
+    const clickId=randomUUID();
+    const requireCurrent=()=>{
+      if(!this.admission||this.state!=='ready'||this.saveGrant!==grant||this.generation!==grant.generation)
+        throw new Error('CU_SAVE_PAUSE_SUPERSEDED');
+    };
+    const check=async(stage,details={})=>{
+      requireCurrent();
+      const result=await this.savePauseCheck({stage,clickId,execution_id:grant.id,generation:grant.generation,
+        episodeId:grant.episodeId,...details});
+      requireCurrent();
+      return result;
+    };
+    const before=await check('prepare',{mark});
+    if(before?.status!=='authorized')throw new Error(before?.reason??'CU_SAVE_PAUSE_DENIED');
+    if(!Number.isSafeInteger(before.target?.pid)||before.target.pid<=0||typeof before.target.process_creation!=='string')
+      throw new Error('CU_SAVE_TARGET_UNCONFIRMED');
+    const call=(name,args)=>{
+      requireCurrent();
+      return this.requestOriginal('tools/call',{name,arguments:{...args,expected_target:before.target}},{upstreamId});
+    };
+    grant.closed=true;grant.clickId=clickId;
+    this.lastImageReceipt=null;
+    try{
+      // Capture directly after Save, with no model turn or process inventory
+      // round trip between the confirmed click and the bound scene check.
+      const click=await call('starcraft_click',{...args,capture_after_ms:40});
+      const payload=textPayload(click?.content);
+      let images=imageBlocks(click?.content);
+      let receipt=await check('clicked',{confirmed:click?.isError!==true&&payload?.status==='clicked'&&
+        payload?.first_click?.status==='clicked'&&payload.first_click.sent===2,
+        captured:images.length>0&&payload?.after_screenshot?.status==='captured'});
+      let key;
+      if(receipt?.status==='open_menu'){
+        const result=await call('starcraft_key',{key:'f10',capture_after_ms:args.capture_after_ms||100});
+        key=textPayload(result?.content);
+        images=imageBlocks(result?.content);
+        receipt=await check('verify',{confirmed:result?.isError!==true&&key?.status==='sent',
+          captured:images.length>0&&key?.after_screenshot?.status==='captured'});
+      }
+      // A dialog still present needs the existing check_save protocol. No
+      // other outcome permits another input under this execution.
+      grant.closed=receipt?.status!=='check_save';
+      return {...click,content:[{type:'text',text:JSON.stringify({...payload,
+        ...(key?{menu_key:key}:{}),save_and_pause:receipt})},...images]};
+    }catch(error){
+      try{await check('unknown');}catch{}
+      throw error;
+    }
+  }
   async handle(message){
     if(!message||typeof message!=='object'||Array.isArray(message)||message.jsonrpc!=='2.0'){
       this.emit(rpcError(null,-32600,'Invalid JSON-RPC request'));return;
@@ -276,21 +345,39 @@ export class ComputerUseLifecycle {
       }else if(message.method==='tools/call'){
         if(!this.admission||this.state!=='ready')throw new Error('CU_ADMISSION_CLOSED');
         if(!this.tools.includes(message.params?.name))throw new Error('CU_UNKNOWN_TOOL');
-        const generation=this.generation;
+        const generation=this.generation,grant=this.saveGrant;
         await this.checkpoint('before_tool');
-        if(!this.admission||generation!==this.generation)throw new Error('CU_ADMISSION_CLOSED');
+        if(!this.admission||generation!==this.generation||grant!==this.saveGrant)throw new Error('CU_ADMISSION_CLOSED');
         const params=clone(message.params),token=params?._meta?.progressToken;
+        const input=['starcraft_click','starcraft_key','starcraft_type_text'].includes(params.name);
+        if(grant&&(grant.busy||input&&(grant.closed||grant.clickId&&!params.arguments?.save_confirmation)))
+          throw new Error('CU_SAVE_PAUSE_INPUT_CLOSED');
+        // Once the requested name is entered, an unmarked click or Enter
+        // could save without the immediate pause. Require the actual image
+        // and confirmation instead of guessing what a coordinate means.
+        if(grant?.targetEntered&&!params.arguments?.save_confirmation&&
+            (params.name==='starcraft_click'||params.name==='starcraft_key'&&
+              (['enter','return'].includes(params.arguments?.key?.trim?.().toLowerCase())||params.arguments?.vk===13)))
+          throw new Error('CU_SAVE_CONFIRMATION_REQUIRED');
+        if(grant)grant.busy=true;
         let mapped;
         if(token!==undefined){mapped=`p:${this.generation}:${++this.sequence}`;
           this.progress.set(idKey(mapped),{generation:this.generation,token});params._meta.progressToken=mapped;}
-        try{result=await this.requestOriginal(message.method,params,{upstreamId:message.id});
+        try{
+          if(params.arguments?.save_confirmation!==undefined)result=await this.confirmSaveClick(grant,params,message.id);
+          else{
+            if(grant&&input)this.lastImageReceipt=null;
+            result=await this.requestOriginal(message.method,params,{upstreamId:message.id});
+          }
           await this.checkpoint('after_tool');
-          if(!this.admission||generation!==this.generation)throw new Error('CU_RELEASED_OUTCOME_UNKNOWN');
+          if(!this.admission||generation!==this.generation||grant!==this.saveGrant)throw new Error('CU_RELEASED_OUTCOME_UNKNOWN');
           if(this.admission&&generation===this.generation&&result?.isError!==true){
+            if(grant?.targetName&&params.name==='starcraft_type_text'&&textPayload(result?.content)?.status==='sent'&&
+                params.arguments?.text?.trim?.().toLowerCase()===grant.targetName)grant.targetEntered=true;
             if(params.name==='starcraft_click'){
               const payload=textPayload(result?.content);
               this.lastConfirmedClick=payload?.status==='clicked'&&params.arguments?.double_click!==true?
-                randomUUID():null;
+                grant?.clickId??randomUUID():null;
             }
             // A briefing digest is historical evidence: it can prove the
             // briefing was read, but never becomes the live current_observation.
@@ -300,7 +387,7 @@ export class ComputerUseLifecycle {
             this.trackBriefingDigest(params.name,params,result);
           }
         }
-        finally{if(mapped)this.progress.delete(idKey(mapped));}
+        finally{if(grant)grant.busy=false;if(mapped)this.progress.delete(idKey(mapped));}
       }else throw new Error('CU_UNSUPPORTED_METHOD');
       this.emit({jsonrpc:'2.0',id:message.id,result});
     }catch(error){this.emit(error.rpc?{jsonrpc:'2.0',id:message.id,error:error.rpc}:rpcError(message.id,-32001,error.message));}
@@ -312,7 +399,7 @@ export class ComputerUseLifecycle {
     const recoveringCleanup=this.state==='cleanup_failed';
     const priorCleanup=this.cleanup;
     // This synchronous section is the actual proxy gate, before the first await.
-    this.admission=false;this.phase=value.phase??'gameplay';this.state='releasing';
+    this.admission=false;this.saveGrant=null;this.phase=value.phase??'gameplay';this.state='releasing';
     this.invalidate();
     if(this.releasing)return this.releasing;
     this.releasing=(async()=>{
@@ -352,6 +439,7 @@ export class ComputerUseLifecycle {
 // Authenticated control is a separate loopback connection, never an MCP tool or
 // model-writable state file. The bearer is stripped from all original children.
 export async function createPrivateLifecycleControl({timeoutMs=10000}={}){
+  let checkSave=null;
   const token=randomBytes(32).toString('hex');let socket=null,connectedBefore=false,closed=false,sequence=0,revision=0;
   let state={phase:'disabled',episodeId:null,generation:0,admission:false,state:'released',childIdentity:null,cleanup:null,failedReason:null};
   const pending=new Map(),peers=new Set();let closing=null;
@@ -373,6 +461,16 @@ export async function createPrivateLifecycleControl({timeoutMs=10000}={}){
           const syncRevision=revision;
           request(state.admission?'enable':'release',state).catch(()=>{if(syncRevision===revision)
              state={...state,admission:false,state:'cleanup_failed',failedReason:'CU_CONTROL_SYNC_FAILED'};});continue;}
+        if(message.saveEvent){
+          const event=message.saveEvent,check=checkSave,version=revision;
+          const current=()=>socket===peer&&!closed&&state.admission&&check&&check===checkSave&&version===revision&&
+            event.episodeId===state.episodeId&&event.generation===state.generation&&event.execution_id===state.savePauseId;
+          const reply=result=>{if(!peer.destroyed)peer.write(JSON.stringify({saveReply:message.id,
+            result:current()?result:{status:'rejected',reason:'CU_SAVE_PAUSE_SUPERSEDED'}})+'\n');};
+          Promise.resolve().then(()=>current()?check(event):null).then(reply,
+            ()=>reply({status:'rejected',reason:'CU_SAVE_PAUSE_CHECK_FAILED'}));
+          continue;
+        }
         const item=pending.get(message.id);if(!item)continue;pending.delete(message.id);clearTimeout(item.timer);
         if(item.revision!==revision){item.reject(new Error('CU_CONTROL_SUPERSEDED'));continue;}
         if(message.error)item.reject(new Error(message.error));else{state={...message.result};item.resolve({...state});}
@@ -387,13 +485,17 @@ export async function createPrivateLifecycleControl({timeoutMs=10000}={}){
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
   server.unref();const endpoint=`127.0.0.1:${server.address().port}`;
   return {endpoint,token,
-    enable(value){
+    enable(args){
+      const {savePauseCheck,...value}=args??{};
       if(closed||!validContext(value)||!phases.has(value.phase))return Promise.reject(new Error('CU_INVALID_ENABLE_CONTEXT'));
       if(state.state==='cleanup_failed')return Promise.reject(new Error('CU_CLEANUP_NOT_VERIFIED'));
+      checkSave=savePauseCheck;
+      if(!checkSave){delete state.savePauseId;delete state.savePauseName;}
       revision++;state={...state,...value,generation:state.admission?state.generation:state.generation+1,admission:true,state:socket?'child_starting':'awaiting_proxy'};
       return request('enable',state);
     },
     release(value={}){if(closed)return Promise.resolve({...state});const phase=value.phase??state.phase??'gameplay';
+      checkSave=null;
       // Repeating release after a verified clean release (and after the proxy
       // socket vanished) must stay idempotent, not manufacture a cleanup failure.
       if(!socket&&state.state==='released'&&state.admission===false){
@@ -416,10 +518,18 @@ export function connectLifecycleControl({endpoint,token,lifecycle}){
   const match=/^127\.0\.0\.1:(\d+)$/.exec(endpoint??'');if(!match||typeof token!=='string'||token.length!==64)throw new Error('CU_INVALID_CONTROL_ENDPOINT');
   const socket=createConnection({host:'127.0.0.1',port:Number(match[1])});let buffer='';const decoder=new StringDecoder('utf8');
   const ready=deferred();let first=true;
+  const checks=new Map();
+  lifecycle.savePauseCheck=event=>{
+    const id=randomUUID(),task=deferred();
+    checks.set(id,task);
+    socket.write(JSON.stringify({id,saveEvent:event})+'\n');
+    return bounded(task.promise,10000,'CU_SAVE_PAUSE_CHECK_TIMEOUT').finally(()=>checks.delete(id));
+  };
   socket.on('connect',()=>socket.write(JSON.stringify({token})+'\n'));
   socket.on('data',chunk=>{buffer+=decoder.write(chunk);if(buffer.length>65536){socket.destroy();return;}let end;
     while((end=buffer.indexOf('\n'))>=0){let message;try{message=JSON.parse(buffer.slice(0,end));}catch{socket.destroy();return;}buffer=buffer.slice(end+1);
       if(!message||typeof message!=='object'||Array.isArray(message)){socket.destroy();return;}
+      if(message.saveReply){checks.get(message.saveReply)?.resolve(message.result);continue;}
       // enable/release update their gates synchronously before yielding. Do not
       // serialize release behind a possibly blocked initialize/enable request.
       const work=message.method==='enable'?lifecycle.enable(message.value):message.method==='release'?lifecycle.release(message.value):
@@ -428,7 +538,8 @@ export function connectLifecycleControl({endpoint,token,lifecycle}){
         error=>{socket.write(JSON.stringify({id:message.id,error:error.message})+'\n');if(first){first=false;ready.reject(error);}});
     }});
   socket.on('error',()=>{ready.reject(new Error('CU_CONTROL_CONNECTION_FAILED'));});
-  socket.on('close',()=>{void lifecycle.release({phase:'stopped',reason:'host_control_closed'});});
+  socket.on('close',()=>{for(const task of checks.values())task.reject(new Error('CU_CONTROL_DISCONNECTED'));
+    void lifecycle.release({phase:'stopped',reason:'host_control_closed'});});
   return {ready:ready.promise,
     close:()=>socket.end()};
 }

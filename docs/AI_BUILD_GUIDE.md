@@ -39,7 +39,7 @@ The default build can fetch [component notices](../NOTICE.md) over HTTPS. For of
 
 ## 2. Build the API where Host will use it
 
-Follow the [API integration guide](https://github.com/lingqi19850821/SC-Singleplayer-AI-Bridge/blob/main/docs/AI_INTEGRATION_GUIDE.md). Build **v68 / ABI 27** from one revision of the Python sources, native sources, loaders and cleanup tools. Earlier v63, v64, v65, v66 and v67 builds also used ABI 27 and may lack current features.
+Follow the [API integration guide](https://github.com/lingqi19850821/SC-Singleplayer-AI-Bridge/blob/main/docs/AI_INTEGRATION_GUIDE.md). Build **v69 / ABI 27** from one revision of the Python sources, native sources, loaders and cleanup tools. Earlier v63, v64, v65, v66, v67 and v68 builds also used ABI 27 and may lack current features.
 
 ```powershell
 Set-Location -LiteralPath $Api
@@ -54,8 +54,8 @@ Check for protocol version `27`, `compiled_only: true`, `game_started: false` an
 
 | DLL | Loader |
 | --- | --- |
-| `scapi_stage5_v68_selected_path.dll` | `stage5_loader_v68_selected_path.exe` |
-| `scapi_stage5_v68_next_episode.dll` | `stage5_loader_v68_next_episode.exe` |
+| `scapi_stage5_v69_selected_path.dll` | `stage5_loader_v69_selected_path.exe` |
+| `scapi_stage5_v69_next_episode.dll` | `stage5_loader_v69_next_episode.exe` |
 
 The [native builder](https://github.com/lingqi19850821/SC-Singleplayer-AI-Bridge/blob/main/tools/build_native.py) checks PE32/x86 and embeds each DLL's absolute path in its loader. Choose a short local API folder. Both the fixed outputs and the files created for later episodes must fit the Win32 path limit. The API automatically shortens episode filenames when needed. If the builder reports that the episode path is still too long, rebuild from a fresh checkout in a shorter final location. **Do not move the outputs or overwrite a resident DLL.** If a target or build lock exists, identify its owner and preserve it. For a new build, use a fresh API checkout at its intended location. A custom output directory does not change Host discovery.
 

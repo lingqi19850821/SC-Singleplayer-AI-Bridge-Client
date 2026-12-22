@@ -20,6 +20,7 @@ import {TacticsMacroDigest,TACTICS_IMMEDIATE_SOURCES,TACTICS_RECOVERY_SOURCES,TA
   TACTICS_IMMEDIATE_DROPPED_EVENT_KINDS,tacticsAttackLocation} from './tactics_macro_digest.mjs';
 import {EventStore} from './event_store.mjs';
 import {TacticsWait} from './tactics_wait.mjs';
+import {RoleDelivery,projectDelivery} from './role_delivery.mjs';
 import {withContextWindows,contextStatus} from './context_window.mjs';
 import {ChatGPTLoginSession} from './login_session.mjs';
 import {startCodexLoopbackProxy} from './codex_loopback_proxy.mjs';
@@ -342,7 +343,12 @@ export class RoleInput {
     this.compactModelInput=compactModelInput;
     this.tail=Promise.resolve();this.information=new PlayerInformationState();this.phase='active';this.seen=new Set();
     this.acceptedAttackRun=null;this.acceptedAttackSequence=0;
-    if(role==='tactics')this.tacticsWait=new TacticsWait(this);
+    if(role==='tactics'){
+      this.delivery=new RoleDelivery();
+      this.digestRevision=0;
+      if(owner.tacticsDigest)owner.tacticsDigest.delivery=this.delivery;
+      this.tacticsWait=new TacticsWait(this);
+    }
     this.retired=false;}
   retire(){
     // Retirement is synchronous and final. Releasing compaction lets any
@@ -363,11 +369,14 @@ export class RoleInput {
     if(typeof this.owner.requestRoleModelInput==='function')return this.owner.requestRoleModelInput(method,params);
     return this.owner.rpc.request(method,params);
   }
-  deliver(messages,{rebase=false,guard=null,activeOnly=false,appendTacticsDigest=null}={}){
+  deliver(messages,{rebase=false,guard=null,activeOnly=false,appendTacticsDigest=null,restore=null}={}){
     if(this.retired)return Promise.reject(new Error('role input retired'));
+    let revision=this.delivery?.revision;
     const scope=feedbackScope(this.owner);
-    const id=randomUUID(),original=clone(messages),copy=normalizeAttackLocationMessages(original,
+    const id=randomUUID(),original=clone(projectDelivery(messages,this.delivery)),copy=normalizeAttackLocationMessages(original,
       {tacticsImmediate:this.role==='tactics'});
+    if(messages.length&&!copy.length&&!appendTacticsDigest&&!restore&&this.delivery&&!this.delivery.allEnabled)
+      return Promise.resolve({status:'filtered_by_role'});
     const wait=this.tacticsWait;
     const peer=wait&&copy.some(m=>m.type==='role_message');
     if(peer)wait.pendingPeers=(wait.pendingPeers??0)+1;
@@ -378,7 +387,7 @@ export class RoleInput {
       if(this.retired)throw new Error('role input retired');
       if(this.owner.stopped||this.failed||this.phase==='unavailable')throw new Error('role input unavailable');
       if(copy!==original&&!copy.length)return {status:'filtered_role_events'};
-      if(!appendTacticsDigest)await this.owner.record('input_queued',{role:this.role,input_id:id,messages:copy});
+      if(!appendTacticsDigest&&!restore)await this.owner.record('input_queued',{role:this.role,input_id:id,messages:copy});
       if(guard&&!guard())return {status:'superseded'};
       if(this.retired)throw new Error('role input retired');
       while(this.compaction){await this.compaction.promise;
@@ -389,6 +398,13 @@ export class RoleInput {
       if(this.retired)throw new Error('role input retired');
       let inputMessages=copy;
       const run=this.owner.runRef;
+      if(restore){
+        const records=restore();
+        if(!records.length)return {status:'no_cached_state'};
+        inputMessages=[{type:'information',run_ref:run,records}];
+        await this.owner.record('input_queued',{role:this.role,input_id:id,messages:inputMessages});
+        if(guard&&!guard())return {status:'superseded'};
+      }
       let attackSequence=this.acceptedAttackRun===run?this.acceptedAttackSequence:0;
       let hasAttack=false;
       if(this.role==='tactics'&&copy.some(message=>message.records?.some(record=>
@@ -419,6 +435,12 @@ export class RoleInput {
       // Materialize a periodic digest only at the actual publication gate. A
       // preceding role input, compaction, or log write may have let a retry
       // start since the original observation arrived.
+      // The discrete rows were queued earlier than the staged digest.
+      // Only the latter may include observations from newly reopened feeds.
+      if(appendTacticsDigest&&revision!==this.delivery?.revision){
+        inputMessages=projectDelivery(inputMessages,this.delivery.since(revision));
+        revision=this.delivery.revision;
+      }
       let digest=appendTacticsDigest?.();
       if(appendTacticsDigest){
         const candidate=digest?[...inputMessages,digest.message]:inputMessages;
@@ -433,14 +455,29 @@ export class RoleInput {
           reason:'tactics_digest_deferred'});
         if(!inputMessages.length)return {status:'tactics_digest_deferred'};
       }
-      const token=wait?.stamp(inputMessages);
-      const prepared=this.information.prepare(encodeInformationInput(inputMessages),{rebase});
-      const modelText=this.compactModelInput?compactInformationForModel(prepared.text,rebase?null:this.information):prepared.text;
-      const input=[{type:'text',text:modelText}];let receipt;
+      // Re-check at publication, after queued work, audit writes and compaction.
+      // A close followed by a reopen must not revive any of that backlog.
+      let token,prepared,modelText,input,receipt;
+      const prepareInput=()=>{
+        inputMessages=projectDelivery(inputMessages,this.delivery?.since(revision));
+        if(!inputMessages.length)return false;
+        token=wait?.stamp(inputMessages);
+        prepared=this.information.prepare(encodeInformationInput(inputMessages),{rebase});
+        const changedBaseline=this.delivery&&this.digestRevision!==this.delivery.revision;
+        modelText=this.compactModelInput?compactInformationForModel(prepared.text,
+          rebase||changedBaseline?null:this.information):prepared.text;
+        input=[{type:'text',text:modelText}];
+        return true;
+      };
+      const muted=async()=>{
+        await this.owner.record('input_filtered',{role:this.role,input_id:id,reason:'role_delivery'});
+        return {status:'filtered_by_role'};
+      };
       try{
         if(this.retired)throw new Error('role input retired');
         if(guard&&!guard())return {status:'superseded'};
         if(this.owner.stopped||this.failed||this.phase==='unavailable')throw new Error('role input stopped before publication');
+        if(!prepareInput())return muted();
         if(this.retired)throw new Error('role input retired');
         if(this.activeTurn){try{receipt=await this.requestModelInput('turn/steer',{threadId:this.threadId,expectedTurnId:this.activeTurn,input});}
           catch(error){if(error.outcomeUnknown||!Number.isInteger(error.code)||!this.owner.isInactiveTurn(error))throw error;
@@ -448,6 +485,7 @@ export class RoleInput {
             if(guard&&!guard())return {status:'superseded'};
             this.activeTurn=null;
             if(activeOnly)return {status:'no_active_turn'};
+            if(this.delivery?.revision!==revision&&!prepareInput())return muted();
             receipt=await this.start(input);}}
         else if(activeOnly)return {status:'no_active_turn'};
         else receipt=await this.start(input);
@@ -459,22 +497,26 @@ export class RoleInput {
       }
       if(guard&&!guard())return {status:'superseded'};
       prepared.commit();
+      if(prepared.deliveredSources.includes('tactics_macro_digest'))this.digestRevision=revision;
       // Receipt and generation checks precede draining any staged changes.
       digest?.commit();
       if(this.role==='tactics')for(const message of inputMessages){
         const digestState=this.owner.tacticsDigest;
-        if(message.type!=='role_recovery'||!digestState||message.run_ref!==digestState.runRef)continue;
+        if((message.type!=='role_recovery'&&!restore)||!digestState||message.run_ref!==digestState.runRef)continue;
         const snapshot=message.records?.find(r=>r.source==='tactics_macro_digest')?.result;
         // A deferred recovery leaves the next accepted digest owing a full table.
         // Compare subsequent updates to exactly what this role actually received.
-        if(Array.isArray(snapshot?.building_memory))digestState.buildings.accept(snapshot);
-        else digestState.buildings.needsSnapshot=true;
+        digestState.acceptRecovery(snapshot,{refresh:!!restore});
       }
       if(hasAttack){this.acceptedAttackRun=run;this.acceptedAttackSequence=attackSequence;}
       const turn_id=receipt.turnId??receipt.turn?.id;
       this.feedbackInput={...scope,turn_id,role_input_id:id};
-      wait?.accepted(token,turn_id,inputMessages);
-      this.owner.watch?.observe(this.role,modelText);
+      const accepted=projectDelivery(inputMessages,this.delivery?.since(revision));
+      if(accepted.length){
+        wait?.accepted(token,turn_id,accepted);
+        this.owner.watch?.observe(this.role,this.delivery?.revision===revision?modelText:
+          encodeInformationInput(projectDelivery(JSON.parse(modelText),this.delivery.since(revision))));
+      }
       await this.owner.record('input_accepted',{role:this.role,input_id:id,turn_id,
         ...(token?{tactics_input:token.id}:{})});
       return receipt;
@@ -652,10 +694,10 @@ export class ThreeRoleClient extends EventEmitter {
   }
   publish(event,data={}){this.emit('event',{event,...data,...(event==='status'?{model_lock:{...this.modelLock},
     game_binding_retry_available:this.gameBindingRetryAvailable===true}:{})});}
-  publishPlayerNotice(source,message,reviewParts){
+  publishPlayerNotice(source,message,reviewParts,savePause){
     if(this.stopped)return;
     const notice={role:'interaction',phase:'final_answer',source,text:message,
-      ...(reviewParts?{review_parts:reviewParts}:{})};
+      ...(reviewParts?{review_parts:reviewParts}:{}),...(savePause?{save_pause:savePause}:{})};
     this.publish('assistant',notice);
     this.record('assistant',notice).catch(error=>this.publish('diagnostic',{
       type:'player_notice_record_failed',source,error:safeErrorMetadata(error)}));
@@ -781,7 +823,8 @@ export class ThreeRoleClient extends EventEmitter {
       return result;
     };
     const lifecycle=this.computerUse.lifecycle;
-    this.session=new SessionSupervisor({cu:{enable:async args=>{const result=await lifecycle.enable(args);
+    this.session=new SessionSupervisor({cu:{enable:async args=>{const result=await lifecycle.enable(args.savePauseId?
+        {...args,savePauseCheck:event=>this.checkSavePauseClick(event)}:args);
         this.computerUseGeneration=result.generation;
         this.computerUseReady=result.state==='ready'&&result.admission===true;return result;},status:()=>lifecycle.status(),
       release:async args=>{this.computerUseReady=false;const errors=this.cancelComputerUseApprovals();const result=await lifecycle.release(args);
@@ -975,6 +1018,7 @@ export class ThreeRoleClient extends EventEmitter {
           return {...health,role_protection_blocked:health.role_protection_blocked===true||!!this.roleIncident};
         },
         observePlayerControl:args=>guardedControl('player_control_observe',args),
+        inspectHandoff:args=>guardedControl('health',args),
         hold:args=>guardedControl('hold',args),freeze:async args=>{
           const token=this.session.operationToken();
           await this.operator?.suspendNativeControl?.();
@@ -1236,8 +1280,8 @@ export class ThreeRoleClient extends EventEmitter {
       (!b.execution.tactical_action||s.tacticalCheckpoint?.execution_id===b.execution.id)&&
       this.operator?.transport===b.transport&&s.executionOwnsCu()&&s.playerControl.ready===true?b:null;
   }
-  inspectSave(b,name,profile){
-    const after=this.saveSnapshot(),key=profile.toLowerCase();
+  inspectSave(b,name,profile,options){
+    const after=this.saveSnapshot(options),key=profile.toLowerCase();
     const affectsTarget=issue=>(!key||!issue.profile||issue.profile===key)&&
       (issue.name===undefined||issue.name===name.toLowerCase());
     if(b.unreadable.some(affectsTarget)||after.unreadable.some(affectsTarget))
@@ -1251,6 +1295,109 @@ export class ThreeRoleClient extends EventEmitter {
     if(file&&!file.sng_size)return {error:'save_file_incomplete'};
     return {files:after.files,file,written:!!file&&!!detectNewOrUpdatedSave(b.files,[file])};
   }
+  // This callback is private to the current CU grant. It receives receipts
+  // from the proxy, never a model assertion that the click or pause worked.
+  async checkSavePauseClick(event){
+    const b=this.currentSaveBaseline(),s=b?.session,menu=s?.playerMenu,request=b?.execution.save_and_pause;
+    const current=()=>!!request&&!!menu&&this.currentSaveBaseline()===b&&s.playerMenu===menu&&s.playerMenuOwnsCu()&&
+      !menu.returning&&!menu.suspended&&b.execution.id===event.execution_id&&event.episodeId===b.episodeId&&
+      event.generation===s.cuGeneration&&!this.roleIncident;
+    if(!current())return rejected('stale_save_pause_grant');
+    const name=this.tacticalCheckpointSaveName(request.save_name),sameName=value=>
+      this.tacticalCheckpointSaveName(value).toLowerCase()===name.toLowerCase();
+    const observe=async()=>{
+      const state=await s.observeFrozenMenu(menu,current),native=state.menu_state,visible=state.visible_phase;
+      // The optional modal observer can be unavailable on 1.05. The current
+      // worker's active, identity-bound menu/control reading is mandatory.
+      if(!current()||state.handoff_pause_owned!==false||native?.active!==true||native.control!==state.control||
+        native.paused!==state.paused||native.menu_open!==state.menu_open||
+        visible?.available===true&&(!visible.fresh||!['playing','paused'].includes(visible.phase)))
+        throw new Error('save_pause_scene_unconfirmed');
+      // The API recognizes only the Game Menu root. Save and overwrite
+      // dialogs may still be paused after that root was replaced.
+      if(state.control==='paused'&&state.paused===true)
+        return state.menu_open===true?'menu':state.menu_open===false?'dialog':null;
+      if(state.control==='player'&&state.paused===false&&state.menu_open===false)return 'playing';
+      throw new Error('save_pause_scene_unconfirmed');
+    };
+    if(event.stage==='prepare'){
+      const mark=event.mark,prior=b.pause;
+      const profile=(request.profile_name??b.profile??'').trim()||prior?.profile||mark?.profile_name?.trim()||'';
+      if(!mark||mark.execution_id!==event.execution_id||!sameName(mark.save_name)||
+        !['save_game','overwrite_confirmation'].includes(mark.scene)||
+        (mark.scene==='save_game'||mark.dialog_save_name!==undefined)&&!sameName(mark.dialog_save_name)||
+        [mark.profile_name,b.profile,prior?.profile].some(value=>value&&value.trim().toLowerCase()!==profile.toLowerCase()))
+        return rejected('save_pause_target_mismatch');
+      if(prior?prior.next!==mark.scene||prior.observation!==mark.observation_id:mark.scene!=='save_game')
+        return rejected('save_pause_click_not_authorized');
+      const cu=await s.cu.status(),image=cu.lastImageReceipt;
+      if(!current()||cu.savePauseId!==b.execution.id||cu.state!=='ready'||!cu.admission||
+          cu.generation!==s.cuGeneration||cu.episodeId!==b.episodeId||!image?.has_image||
+          image.generation!==cu.generation||image.id!==mark.observation_id||image.id===b.execution.previousImageId)
+        return rejected('fresh_cu_image_required');
+      if(!['menu','dialog'].includes(await observe())||!current()||b.pause!==prior||s.game.operatorCompactionActive())
+        return rejected('save_pause_menu_unconfirmed');
+      const before=this.inspectSave(b,name,profile,{beforeSave:true});
+      if(before.error||before.written||mark.scene==='overwrite_confirmation'&&!before.file)
+        return rejected(before.error??'save_pause_target_changed');
+      b.pause={clickId:event.clickId,profile,stage:'clicked',scene:mark.scene};
+      return {status:'authorized',target:{pid:menu.session.pid,process_creation:menu.session.process_creation}};
+    }
+    const attempt=b.pause;
+    if(!attempt||attempt.clickId!==event.clickId||attempt.receipt||
+        (event.stage!=='unknown'&&event.stage!==attempt.stage))return rejected('stale_save_pause_click');
+    attempt.stage='checking';
+    const finish=(reason,paused=false)=>{
+      if(!current()||b.pause!==attempt)return rejected('stale_save_pause_grant');
+      const saved=!!attempt.file,receipt=attempt.receipt={status:saved&&paused?'paused':'unconfirmed',
+        save_name:name,save_confirmed:saved,pause_confirmed:paused,automatic_retry:false,...(reason?{reason}:{})};
+      const message=saved&&paused?'已确认保存「'+name+'」并暂停游戏。等待你的继续指令。':
+        (saved?'已确认存档「'+name+'」写入。':'尚未确认存档「'+name+'」写入。')+
+        (paused?'游戏已暂停。':'游戏暂停未确认。')+'未自动重复输入。';
+      this.publishPlayerNotice('session_supervisor',message,undefined,
+        {save_name:name,save_confirmed:saved,pause_confirmed:paused});
+      this.record('player_save_pause',{...receipt,execution_id:b.execution.id,cu_generation:event.generation,
+        episode_id:b.episodeId,run_ref:b.runRef,click_id:event.clickId}).catch(()=>{});
+      return receipt;
+    };
+    if(event.stage==='unknown')return finish('save_pause_input_unknown');
+    if(event.stage==='clicked'&&!event.confirmed)return finish('save_click_unconfirmed');
+    try{
+      if(event.stage==='verify'){
+        const paused=await observe()==='menu';
+        return finish(event.confirmed&&event.captured&&paused?null:'menu_key_unconfirmed',paused);
+      }
+      let change=this.inspectSave(b,name,attempt.profile);
+      if(change.written)attempt.file=change.file;
+      let scene=await observe();
+      // The save closes its dialog asynchronously. Re-read only the facts
+      // still in transition, never replay the click or toggle an open menu.
+      for(let i=0;i<6&&current()&&!change.error&&(!change.written||scene!=='playing');i++){
+        await new Promise(resolve=>setTimeout(resolve,40));
+        if(!current())return rejected('stale_save_pause_grant');
+        if(!change.written){
+          change=this.inspectSave(b,name,attempt.profile);
+          if(change.written)attempt.file=change.file;
+        }
+        scene=await observe();
+      }
+      if(!current())return rejected('stale_save_pause_grant');
+      if(change.error)return finish(change.error,scene==='menu');
+      if(!change.written&&['menu','dialog'].includes(scene)&&event.captured){
+        attempt.stage='check_save';
+        return {status:'check_save',save_confirmed:false,pause_confirmed:scene==='menu',automatic_retry:false};
+      }
+      if(!change.written)return finish('save_file_not_updated');
+      if(scene==='menu')return finish(null,true);
+      if(scene!=='playing'||!event.captured)return finish('save_pause_scene_unconfirmed');
+      // Revalidate after file IO, immediately before permitting the key.
+      scene=await observe();
+      if(scene==='menu')return finish(null,true);
+      if(scene!=='playing'||!current())return finish('save_pause_superseded');
+      attempt.stage='verify';
+      return {status:'open_menu'};
+    }catch{return finish('save_pause_scene_unconfirmed');}
+  }
   async checkSave(args,tactical){
     const b=this.currentSaveBaseline(),name=this.tacticalCheckpointSaveName(args.save_name);
     if(!['save_game','overwrite_confirmation','other'].includes(args.scene)||
@@ -1259,7 +1406,7 @@ export class ThreeRoleClient extends EventEmitter {
       (tactical&&(b.execution.tactical_action!=='save'||
         b.execution.tactical_save_name.toLowerCase()!==name.toLowerCase())))
       return rejected('stale_or_unbound_save');
-    const profile=text(args.profile_name)?args.profile_name.trim():b.profile||this.activeSaveProfile||'';
+    const profile=text(args.profile_name)?args.profile_name.trim():b.pause?.profile||b.profile||this.activeSaveProfile||'';
     if(b.profile&&b.profile.toLowerCase()!==profile.toLowerCase())return rejected('save_profile_mismatch');
     const generation=b.session.cuGeneration;
     const cu=await b.session.cu.status(),image=cu.lastImageReceipt;
@@ -1271,12 +1418,21 @@ export class ThreeRoleClient extends EventEmitter {
     if(change.error)return rejected(change.error);
     const result={status:'observed',save_name:name,file_updated:change.written,automatic_retry:false};
     if(change.written)return {...result,next:'saved'};
-    if(args.scene==='overwrite_confirmation')return {...result,next:'verify_overwrite'};
+    const pause=b.pause;
+    if(b.execution.save_and_pause&&(!pause||pause.stage!=='check_save'||pause.next||
+        pause.scene!=='save_game'||image.confirmed_click_id!==pause.clickId||
+        name.toLowerCase()!==this.tacticalCheckpointSaveName(b.execution.save_and_pause.save_name).toLowerCase()||
+        pause.profile.toLowerCase()!==profile.toLowerCase()))return {...result,next:'stop_retry'};
+    if(args.scene==='overwrite_confirmation'){
+      if(pause)Object.assign(pause,{next:args.scene,observation:args.observation_id});
+      return {...result,next:'verify_overwrite'};
+    }
     // Interaction reads the actual dialog. A click receipt alone cannot confirm a save.
     if(args.scene!=='save_game'||!text(image.confirmed_click_id)||
       this.tacticalCheckpointSaveName(args.dialog_save_name).toLowerCase()!==name.toLowerCase()||b.retryIssued)
       return {...result,next:'stop_retry'};
     b.retryIssued=true;
+    if(pause)Object.assign(pause,{next:args.scene,observation:args.observation_id});
     return {...result,next:'retry_save',instruction:'Click Save once more on this same confirmed dialog, then verify the new screen and file. Do not double-click or cancel first.'};
   }
   tacticalCheckpointRequest(requestMessageId){
@@ -1556,7 +1712,9 @@ export class ThreeRoleClient extends EventEmitter {
       }
       if(receipt?.status==='superseded')throw new Error('opening_dialogue_delivery_superseded');
       if(options?.guard&&!options.guard())return;
-      if(!roleInput){
+      if(!roleInput&&receipt?.status==='filtered_by_role'){
+        await this.record('input_filtered',{role,input_id,reason:'role_delivery'});
+      }else if(!roleInput){
         const turn_id=receipt?.turnId??receipt?.turn?.id??null;
         if(state&&state===this.roles[role])state.feedbackInput={...scope,turn_id,role_input_id:input_id};
         await this.record('input_accepted',{role,input_id,turn_id});
@@ -1720,8 +1878,9 @@ export class ThreeRoleClient extends EventEmitter {
       !['list_saves','record_save','prepare_load'].includes(args.action))return rejected('invalid_save_context_action');
     try{
       const explicitProfile=typeof args.profile_name==='string'&&args.profile_name.trim()?args.profile_name.trim():'';
-      if(explicitProfile)this.activeSaveProfile=explicitProfile;
-      const boundProfile=args.action==='record_save'?this.currentSaveBaseline()?.profile:null;
+      const save=args.action==='record_save'?this.currentSaveBaseline():null;
+      if(explicitProfile&&!save?.execution.save_and_pause)this.activeSaveProfile=explicitProfile;
+      const boundProfile=save?.pause?.profile||save?.profile;
       const effectiveProfile=explicitProfile||boundProfile||this.activeSaveProfile||'';
       if(args.action==='list_saves'){
         const allFiles=scanSaveFiles(this.saveDir);
@@ -1733,7 +1892,9 @@ export class ThreeRoleClient extends EventEmitter {
           context_bundles:{...listed,total:entries.length,entries}};
       }
       if(args.action==='record_save'){
-        const playerSave=this.currentSaveBaseline();
+        const playerSave=save;
+        if((args.execution_id!==undefined||playerSave?.execution.save_and_pause)&&
+            (!playerSave||playerSave.execution.id!==args.execution_id))return rejected('stale_or_unbound_save');
         if(playerSave?.execution.tactical_action)return rejected('player_save_required');
         if(playerSave?.profile&&playerSave.profile.toLowerCase()!==effectiveProfile.toLowerCase())
           return rejected('save_profile_mismatch');
@@ -1757,6 +1918,11 @@ export class ThreeRoleClient extends EventEmitter {
           this.preSaveScan=afterScan;
           return {status:'not_found',reason:'save_file_not_observed_on_disk'};
         }
+        if(playerSave?.execution.save_and_pause){
+          const file=playerSave.pause?.file;
+          if(!file||file.save_key!==selected.save_key||file.sng_size!==selected.sng_size||
+              file.sng_mtime_ns!==selected.sng_mtime_ns)return rejected('save_pause_target_changed');
+        }
         const saved=this.saveContextStore.saveBundle({
           save_name:selected.save_name,
           profile_name:selected.profile_name||effectiveProfile,
@@ -1776,6 +1942,7 @@ export class ThreeRoleClient extends EventEmitter {
         if(saved.profile_name)this.activeSaveProfile=saved.profile_name;
         this.preSaveScan=afterScan;
         const recorded={status:'recorded',save_key:saved.save_key,save_name:saved.save_name,
+          ...(playerSave?.pause?.receipt?{save_and_pause:playerSave.pause.receipt}:{}),
           profile_name:saved.profile_name,sng_path:saved.sng_path,sng_size:saved.sng_size,
           has_snapshots:saved.snapshot_count>0};
         await this.record('save_context_recorded',{...recorded,slot_dir:saved.dir_name});
@@ -2811,7 +2978,7 @@ export class ThreeRoleClient extends EventEmitter {
             ...(scope.episodeId?{episode_id:scope.episodeId,goal_version:this.goalVersion}:{}),records:[
             ...(digest.knowledgeUpdates.length?[{source:'knowledge_updates',update:'append',
               result:{status:'available',source:'knowledge',entries:digest.knowledgeUpdates}}]:[]),
-            {source:'tactics_macro_digest',update:'replace',result:digest.result},
+            ...(digest.result?[{source:'tactics_macro_digest',update:'replace',result:digest.result}]:[]),
           ]};
           return {message,current:()=>delivery.current()&&!this.tacticsDigestRetry?.current()&&
             this.tacticsDigestRetryGeneration===retryGeneration,commit:()=>{
@@ -2850,8 +3017,9 @@ export class ThreeRoleClient extends EventEmitter {
       this.record('public_information',{run_ref:this.runRef,messages:original}).catch(error=>this.fatal(error));
       return Promise.resolve({status:'filtered_onscreen_location'});
     }
-    // Only the operator's genuine app-server receipt controls the original
-    // Python delivery_ack. Other roles never enter this upstream ACK barrier.
+    // Operator's driver alone resolves the Python delivery_ack. Visible rows
+    // require a real app-server receipt. An intentionally muted batch instead
+    // advances only the Host baseline. Other roles never enter this barrier.
     // Experience records are private notebooks: never leak one role's entries
     // into another role's filtered batch.
     const filterMessages=(role,sources=null,batch=messages)=>{
@@ -4340,6 +4508,40 @@ export class ThreeRoleClient extends EventEmitter {
       return unavailable;
     }
   }
+  configureDelivery(role,{threadId,turnId,arguments:args}){
+    const state=this.roles[role],sink=role==='operator'?this.operator:state;
+    if(!sink?.delivery||state?.threadId!==threadId||this.bindings.get(threadId)!==role||
+      !turnId||sink.activeTurn!==turnId||state.retired||state.failed||sink.failed||sink.closing||
+      this.stopped||this.session?.stopped)return rejected('delivery_context_changed');
+    const policy=sink.delivery,change=policy.change(args);
+    if(!change)return rejected('invalid_delivery_settings');
+    const {previous,closed,reopened}=change,settings=policy.settings();
+    if(!closed.length&&!reopened.length)return settings;
+    if(role==='tactics'){
+      this.tacticsDigest.deliveryChanged(previous);
+      state.tacticsWait.deliveryChanged(previous);
+    }else sink.deliveryChanged(previous);
+    this.record('role_delivery_changed',{role,thread_id:threadId,run_ref:this.runRef,...settings})
+      .catch(error=>this.fatal(error));
+    if(!reopened.length||!this.runRef)return settings;
+    const run=this.runRef,session=this.session,episode=session?.episodeId,binding=sink.gameHostBinding;
+    const guard=()=>!this.stopped&&this.roles[role]===state&&!state.retired&&!state.failed&&
+      this.session===session&&!session?.stopped&&session?.episodeId===episode&&this.runRef===run&&
+      (role!=='operator'||this.operator===sink&&sink.gameHostBinding===binding&&!binding?.retiring);
+    // Serialize refresh behind pending observations. Rebuild current state at
+    // the head of the queue, never walk an event log or repeat a command.
+    const delivery=role==='operator'?sink.deliver('[]',{guard,restore:previous}):
+      sink.deliver([],{guard,rebase:true,restore:()=>{
+        if(this.tacticsDigest.runRef!==run)return [];
+        return this.tacticsDigest.recoveryRecords({actionSeq:this.actionSeq,currentOnly:true})
+          .filter(r=>r.source==='tactics_macro_digest'?!this.holdsTacticsDigest():!previous.allowsSource(r.source))
+          .map(r=>({...r,restored_from_cache:true,observation_time_preserved:true,
+            temporal:'cached_observation_not_new_observation'}));
+      }});
+    // The normal role tail already owns delivery failure and cancellation.
+    delivery.catch(()=>{});
+    return {...settings,refresh:'queued'};
+  }
   handleTool(role,message){
     const p=message.params,args=p.arguments;
     if(this.stopped||p.namespace!=null&&p.namespace!=='')return this.respondTool(message.id,toolResult(rejected('client_stopped_or_wrong_namespace')));
@@ -4389,7 +4591,8 @@ export class ThreeRoleClient extends EventEmitter {
     const task=(async()=>{
       if(!args||typeof args!=='object'||Array.isArray(args))return toolResult(rejected('invalid_arguments'));
       let result;
-      if(p.tool==='scapi_watch')result=await this.watch.begin(role,args,p.turnId);
+      if(p.tool==='scapi_delivery')result=this.configureDelivery(role,p);
+      else if(p.tool==='scapi_watch')result=await this.watch.begin(role,args,p.turnId);
       else if(p.tool==='scapi_action_control')result=this.watch.control(args,p.turnId);
       else if(p.tool==='scapi_wait_for_update'){
         const wait=this.roles.tactics?.tacticsWait;

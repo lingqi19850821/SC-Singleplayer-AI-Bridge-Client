@@ -1,4 +1,4 @@
-"""Worker FIFO interrupts, journal replay and current-frame boundaries with v68."""
+"""Worker FIFO interrupts, journal replay and current-frame boundaries on ABI 27."""
 
 from contextlib import closing
 import json

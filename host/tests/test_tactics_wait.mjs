@@ -415,3 +415,39 @@ test('a completion matching an otherwise unchanged periodic observation can wake
   assert.equal((await f.result(pending)).triggered_by,'building_completed');
   assert.equal(f.batches().length,1);
 });
+
+test('a selective wait receives Stasis and Recall, with no unsolicited wake or raw tactical viewport',async t=>{
+  const f=await setup(t);
+  const id=f.wait({event_kinds:['own_building_lost','text']});
+  const area={kind:'recall',visible_bounds_px:{left:12,top:20,right:30,bottom:40}};
+  const shot=(tick,active)=>replace('observe_view',{status:'observed',observed_tick_ms:tick,
+    units:{'entity:1':{relation:'own',name:'Zerg Hydralisk',visible_states:active?['stasis_field']:[]}},
+    visible_effects:active?[area]:[]});
+  await f.deliver(1100,[resources(170)]);
+  await f.deliver(4100,[shot(48473984,true)]);
+  const sample=f.batches().at(-1).flatMap(m=>m.records??[]).find(r=>r.source==='tactics_macro_digest');
+  assert.deepEqual(sample.result.visible_recall,{observed_tick_ms:48473984,count:1});
+  assert.deepEqual(sample.result.visible_unit_effects.units[0].visible_states,['stasis_field']);
+  assert.doesNotMatch(JSON.stringify(f.batches()),/visible_bounds_px|observe_view/);
+  assert.match(JSON.stringify(f.operator),/visible_bounds_px/);
+  await f.deliver(8000,[shot(48483000,false)]);
+  assert.equal(f.role.information.states.get('tactics_macro_digest').visible_recall,undefined);
+  assert.equal(f.replies.has(id),false);
+  await f.deliver(8100,[events({kind:'text',text:'Harvesting Complete.',sequence:1})]);
+  assert.equal((await f.result(id)).triggered_by,'text');
+});
+
+test('a short spell that disappears during the event gap stays historical in the next waiting digest',async t=>{
+  const f=await setup(t);
+  const id=f.wait({minerals_at_least:500});
+  await f.deliver(100,[replace('observe_view',{status:'observed',observed_tick_ms:42,units:{},
+    visible_effects:[{kind:'recall',visible_bounds_px:{left:1,top:2,right:70,bottom:90}}]})]);
+  await f.deliver(700,[replace('observe_view',{status:'observed',observed_tick_ms:50,units:{},visible_effects:[]})]);
+  await f.deliver(4100,[resources(110)]);
+  const last=f.role.information.states.get('tactics_macro_digest');
+  assert.deepEqual(last.recent_spell_sightings,{recall:{observed_tick_ms:42,count:1}});
+  assert.equal(last.visible_recall,undefined);
+  assert.equal(f.replies.has(id),false);
+  await f.deliver(17500,[resources(500)]);
+  assert.equal((await f.result(id)).triggered_by,'minerals_at_least');
+});
